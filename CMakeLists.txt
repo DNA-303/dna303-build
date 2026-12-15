@@ -297,6 +297,10 @@ foreach(id ${LEMUS_PLUGIN_MACHINES})
   if(NOT EXISTS ${_lemus_icon})
     set(_lemus_icon ${CMAKE_CURRENT_SOURCE_DIR}/host/icon.png)
   endif()
+  set(_lemus_shown_name "${LEMUS_PLUGIN_${id}_NAME}")
+  if(id STREQUAL "tb303")
+    set(_lemus_shown_name "DNA-303")
+  endif()
   juce_add_plugin(plugin_${id}
     COMPANY_NAME "Lemus"
     BUNDLE_ID "org.lemusdev.${id}"
@@ -307,6 +311,8 @@ foreach(id ${LEMUS_PLUGIN_MACHINES})
     LV2URI "${LEMUS_SITE}/${LEMUS_PLUGIN_${id}_NAME}"
     FORMATS ${_lemus_formats}
     PRODUCT_NAME "${LEMUS_PLUGIN_${id}_NAME}"
+    # The name a DAW's plugin list shows (the files keep the product name above).
+    PLUGIN_NAME "${_lemus_shown_name}"
     VERSION ${LEMUS_PLUGIN_${id}_VERSION}
     DESCRIPTION "${LEMUS_PLUGIN_${id}_DESCRIPTION}"
     NEEDS_MIDI_INPUT TRUE
