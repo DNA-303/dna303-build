@@ -1,0 +1,169 @@
+#pragma once
+
+#include "Machine.h"
+#include "SlotParameter.h"
+
+#include <juce_audio_processors/juce_audio_processors.h>
+
+#include <array>
+#include <atomic>
+#include <bitset>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+// The host plugin. Each machine's own plugin (ro-mono-303) is this class built with that machine
+// alone (LEMUS_MACHINE): an instance starts with it loaded. Lemus (instruments) and Lemus FX
+// (effects) are this class built with all their machines: an instance starts empty, the user picks
+// a machine, and the instance keeps that machine. Either way the session saves which machine it
+// is. The machine is an AudioProcessor of its own, run inside this one: audio, MIDI, the host's
+// transport, state and the editor pass straight through, and its parameters appear to the host
+// through the fixed slots.
+class LemusProcessor final : public juce::AudioProcessor, public juce::ChangeBroadcaster, private juce::AudioProcessorListener, private juce::AsyncUpdater {
+public:
+	static constexpr int kSlots = 128;
+	static constexpr bool kInstrument = JucePlugin_IsSynth != 0;
+
+	LemusProcessor();
+	~LemusProcessor() override;
+
+	void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+	void releaseResources() override;
+	bool isBusesLayoutSupported(const BusesLayout &layouts) const override;
+	void processBlock(juce::AudioBuffer<float> &, juce::MidiBuffer &) override;
+	// The host's bypass: the machine doesn't run, so MIDI sent meanwhile never reaches it. An
+	// instrument lets go of the notes it still holds at the first block after (processBlock).
+	void processBlockBypassed(juce::AudioBuffer<float> &, juce::MidiBuffer &) override;
+	void setNonRealtime(bool isNonRealtime) noexcept override;
+	juce::VST3ClientExtensions *getVST3ClientExtensions() override;
+
+	juce::AudioProcessorEditor *createEditor() override;
+	bool hasEditor() const override { return true; }
+
+	const juce::String getName() const override { return JucePlugin_Name; }
+	bool acceptsMidi() const override { return JucePlugin_WantsMidiInput != 0; }
+	bool producesMidi() const override { return JucePlugin_ProducesMidiOutput != 0; }
+	bool isMidiEffect() const override { return JucePlugin_IsMidiEffect != 0; }
+	double getTailLengthSeconds() const override { return m_tail.load(); }
+
+	int getNumPrograms() override { return 1; }
+	int getCurrentProgram() override { return 0; }
+	void setCurrentProgram(int) override {}
+	// One preset, named: hosts list it, and the VST3 validator fails an unnamed one.
+	const juce::String getProgramName(int) override { return "Default"; }
+	void changeProgramName(int, const juce::String &) override {}
+
+	void getStateInformation(juce::MemoryBlock &destData) override;
+	void setStateInformation(const void *data, int sizeInBytes) override;
+
+	// The state in a file of the user's (message thread): the bytes a session keeps, which is also
+	// what the standalone app's Options menu saves and loads. Each returns the empty string, or
+	// what went wrong. A load into a playing instance holds the audio for the moment it takes.
+	juce::String saveStateTo(const juce::File &file);
+	juce::String loadStateFrom(const juce::File &file);
+	// The State pop-up's Reset: the loaded machine made again from the ROM folder with none of its
+	// state, as a new instance starts (its memory as a new one holds it, every control and setting
+	// at its default). Message thread. False while the instance is empty.
+	bool resetMachine();
+	// The name of the preset the user last saved or loaded in the 303's preset bar. It is kept in the
+	// session's state, so the bar still names it when the window is reopened or the project is. Empty:
+	// none. Any thread.
+	juce::String presetName() const
+	{
+		const juce::SpinLock::ScopedLockType lock(m_presetLock);
+		return m_presetName;
+	}
+	void setPresetName(const juce::String &name)
+	{
+		const juce::SpinLock::ScopedLockType lock(m_presetLock);
+		m_presetName = name;
+	}
+
+	// The loaded machine, or nullptr while the instance is empty. Message thread.
+	const lemus::MachineInfo *machine() const { return m_info; }
+	juce::AudioProcessor *machineProcessor() const { return m_machine.get(); }
+	lemus::SlotParameter &slot(int i) { return *m_slots[size_t(i)]; }
+
+	// Loads a machine into the instance (message thread). False if this host doesn't have it or
+	// its required ROMs aren't in the ROM folder. Listeners get a change message.
+	bool selectMachine(const juce::String &id);
+
+	// The ROMs a machine lists that the ROM folder doesn't have, optional ones included.
+	static std::vector<lemus::RomSpec> missingRoms(const lemus::MachineInfo &info);
+	// True if any of `roms` is required.
+	static bool anyRequired(const std::vector<lemus::RomSpec> &roms);
+
+	// A session's machine that couldn't be loaded (this build doesn't have it, or its ROMs are
+	// missing). Its state is kept, so saving doesn't lose it; retryMissing() loads it once it can.
+	const juce::String &missingMachine() const { return m_missingId; }
+	bool retryMissing();
+
+	// Which artwork the loaded machine got, for the About box.
+	const juce::String &artworkNote() const { return m_artworkNote; }
+	// Reads the loaded machine's artwork from the ROM folder again (message thread). If it changed,
+	// hands it to the machine and sends a change message, so the editor builds the machine's editor
+	// again, and returns true.
+	bool reloadArtwork();
+	// Goes up each time the artwork changes.
+	int artworkVersion() const { return m_artworkVersion; }
+	// The optional ROMs the loaded machine runs without, and what it lacks, for the About box.
+	const juce::String &romNote() const { return m_romNote; }
+	// The same ROMs, for the bar: while there are any it shows the mode and offers to add them.
+	const std::vector<lemus::RomSpec> &romsWithout() const { return m_without; }
+	// Reloads the machine if the ROM folder now has more of its ROMs, keeping its state (message
+	// thread): an optional ROM added since it loaded comes into use. False if nothing new is there.
+	bool reloadWithRoms();
+
+private:
+	static BusesProperties buses();
+	std::unique_ptr<juce::AudioProcessor> createMachine(const lemus::MachineInfo &info);
+	static juce::String artworkNote(const lemus::ArtworkSpec &spec, const lemus::romfolder::ArtworkFound &art);
+	static juce::String fingerprint(const lemus::romfolder::ArtworkFound &art);
+	void install(const lemus::MachineInfo &info, std::unique_ptr<juce::AudioProcessor> machine, bool announceValues);
+	void configure(juce::AudioProcessor &machine);
+	// A brand-new instance (no session state, no preset picked) starts on the user's INIT preset, if they have one.
+	void handleAsyncUpdate() override;
+	std::atomic<bool> m_fresh{true};
+
+	void audioProcessorParameterChanged(juce::AudioProcessor *, int index, float newValue) override;
+	void audioProcessorChanged(juce::AudioProcessor *, const juce::AudioProcessorListener::ChangeDetails &) override;
+	void audioProcessorParameterChangeGestureBegin(juce::AudioProcessor *, int index) override;
+	void audioProcessorParameterChangeGestureEnd(juce::AudioProcessor *, int index) override;
+
+	std::array<lemus::SlotParameter *, kSlots> m_slots{};
+	const lemus::MachineInfo *m_info = nullptr;
+	std::unique_ptr<juce::AudioProcessor> m_machine;
+	// Machines replaced by a session load. Kept until this instance goes: a host may still be
+	// reading a slot that pointed into one.
+	std::vector<std::unique_ptr<juce::AudioProcessor>> m_retired;
+
+	juce::String m_missingId;
+	juce::MemoryBlock m_missingState;
+	juce::String m_artworkNote;
+	int m_artworkVersion = 0;
+	juce::String m_artworkPrint; // what the loaded artwork was read from (fingerprint)
+	juce::String m_romNote;
+	std::vector<lemus::RomSpec> m_without;
+
+	mutable juce::SpinLock m_presetLock;
+	juce::String m_presetName;
+
+	double m_rate = 44100.0;
+	int m_block = 512;
+	bool m_prepared = false;
+	std::atomic<double> m_tail{0.0};
+
+	// The MIDI notes and sustain pedals the machine was sent and still holds (an instrument, audio
+	// thread). A note-off sent while the plugin is bypassed never reaches the machine, and one it
+	// misses can leave a note sounding (ko-mono-20 counted note-ons against note-offs), so when it
+	// runs again after a bypass every held note gets a note-off, and every held pedal a CC 64 of 0,
+	// ahead of that block's own MIDI.
+	void trackMidi(const juce::MidiBuffer &midi);
+	void releaseHeld(juce::MidiBuffer &midi);
+	std::array<std::bitset<128>, 16> m_heldNotes{};
+	uint16_t m_sustained = 0; // a bit per channel
+	bool m_bypassed = false;
+	juce::MidiBuffer m_releaseMidi;
+
+	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LemusProcessor)
+};

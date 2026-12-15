@@ -1,0 +1,42 @@
+# Builds the DNA-303 Windows installer (.exe) on GitHub's free Windows runner. Run it by hand:
+# Actions tab -> dna303-windows-installer -> Run workflow. The installer is the run's artifact.
+name: dna303-windows-installer
+on:
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get JUCE
+        shell: pwsh
+        run: |
+          if (-not (Test-Path third_party/JUCE/CMakeLists.txt)) { git clone --depth 1 https://github.com/juce-framework/JUCE.git third_party/JUCE }
+      - name: Configure
+        shell: pwsh
+        run: cmake -S . -B build/release-win -G "Visual Studio 17 2022" -A x64 -DLEMUS_MACHINES=tb303 -DLEMUS_COPY_PLUGINS=OFF
+      - name: Build
+        shell: pwsh
+        run: cmake --build build/release-win --config Release --parallel --target plugin_tb303_VST3 plugin_tb303_Standalone
+      - name: Stage
+        shell: pwsh
+        run: |
+          tools/release/windows.ps1 -Build build/release-win
+          $zip = Get-ChildItem dist/*-windows.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath stage
+          $dir = (Get-ChildItem stage -Directory | Select-Object -First 1).FullName
+          "STAGE=$dir" >> $env:GITHUB_ENV
+          $v = ($zip.BaseName -replace '^ro-mono-303-','' -replace '-windows$','')
+          "VERSION=$v" >> $env:GITHUB_ENV
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$env:VERSION" "/DStageDir=$env:STAGE" "/DOutDir=$PWD\dist" tools/release/dna303.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DNA-303-windows
+          path: |
+            dist/*.exe
+            dist/*.zip
