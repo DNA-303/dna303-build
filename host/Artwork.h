@@ -218,14 +218,16 @@ private:
 			return d.getOutlineAsPath();
 		juce::Path p;
 		bool evenOdd = false;
-		for (auto *child : d.getChildren())
+		// Through Component: newer JUCE versions make Drawable's own getTransform() protected.
+		const juce::Component &comp = d;
+		for (juce::Component *child : comp.getChildren())
 			if (auto *cd = dynamic_cast<const juce::Drawable *>(child)) {
 				const auto part = outlineOf(*cd);
 				evenOdd = evenOdd || !part.isUsingNonZeroWinding();
 				p.addPath(part);
 			}
 		p.setUsingNonZeroWinding(!evenOdd);
-		p.applyTransform(d.getTransform());
+		p.applyTransform(comp.getTransform());
 		return p;
 	}
 
