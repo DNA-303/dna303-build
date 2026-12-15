@@ -252,6 +252,17 @@ p.push_back(std::make_unique<AudioParameterChoice>(
 			})));
 	p.push_back(std::make_unique<AudioParameterChoice>(
 		ParameterID{"filtertype", 1}, "Filter Type", StringArray{"303", "OTA", "Moog"}, 0));
+	// POLY's voice count (4 as before) and the pattern generator's time division (added last, so no older
+	// host automation slot moves).
+	p.push_back(std::make_unique<AudioParameterChoice>(
+		ParameterID{"voices", 1}, "Poly Voices", StringArray{"2", "3", "4"}, 2));
+	p.push_back(std::make_unique<AudioParameterChoice>(
+		ParameterID{"timediv", 1}, "Time Division", StringArray{"1/2", "2/3", "1", "3/2", "2"}, 2));
+	// Pattern generator triggers: the lane going up through 0.5 writes a new pattern.
+	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"genrandom", 1}, "Generate Random", false));
+	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"genwild", 1}, "Generate Wild", false));
+	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"gensafe", 1}, "Generate Safe", false));
+	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"patchrandom", 1}, "Randomize Patch", false));
 	return {p.begin(), p.end()};
 }
 
@@ -375,6 +386,12 @@ TB303Processor::TB303Processor(const juce::MemoryBlock *rom, lemus::Artwork artw
     m_drone = get("drone");
     m_filterType = get("filtertype");
     m_poly = get("poly");
+    m_voicesParam = get("voices");
+    m_timeDivParam = get("timediv");
+    m_genParam[0] = get("genrandom");
+    m_genParam[1] = get("genwild");
+    m_genParam[2] = get("gensafe");
+    m_genParam[3] = get("patchrandom");
     m_vcaAttack = get("vcaattack");
     m_vcaAttackDest = get("vcaattackdest");
     m_vcfAttack = get("vcfattack");
@@ -475,7 +492,19 @@ void TB303Processor::renderVoice(float *out, int n, int at)
 			}
 		}
 		if (m_polyOn)
-			juce::FloatVectorOperations::multiply(out + done, 0.6f, chunk); // four voices share the headroom
+			{ // the voices share the headroom; the gain follows the voice count smoothly
+				const float target = polyGain();
+				if (m_polyGainNow == target) {
+					juce::FloatVectorOperations::multiply(out + done, target, chunk);
+				} else {
+					const float step = (target - m_polyGainNow) / float(chunk);
+					for (int i = 0; i < chunk; ++i) {
+						m_polyGainNow += step;
+						out[done + i] *= m_polyGainNow;
+					}
+					m_polyGainNow = target;
+				}
+			}
 
 		done += chunk;
 	}
@@ -565,6 +594,7 @@ bool TB303Processor::isBusesLayoutSupported(const BusesLayout &layouts) const
 
 void TB303Processor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
+	m_genPrimed.store(false);
 	m_rate = sampleRate;
 	m_oscStride = std::max(1, juce::roundToInt(sampleRate / 11025.0));
 	m_lfoBlockSize = std::max(1, samplesPerBlock);
@@ -576,7 +606,6 @@ void TB303Processor::prepareToPlay(double sampleRate, int samplesPerBlock)
 	m_voice.prepare(sampleRate, samplesPerBlock);
 	{
 		auto ec = currentControls();
-		ec.drone = false;
 		for (auto &ex : m_extra) {
 			ex.voice.setControls(ec);
 			ex.voice.prepare(sampleRate, samplesPerBlock);
@@ -729,6 +758,155 @@ juce::String TB303Processor::randomizePattern(int style)
 	return juce::String(style == 1 ? "WILD" : style == 2 ? "SAFE" : "RANDOM") + "  PATTERN " + slotName(m_randomSlot) + "  (SHIFT-CLICK: UNDO)";
 }
 
+void TB303Processor::handleAsyncUpdate() // message thread
+{
+	const int req = m_genRequest.exchange(0);
+	for (int i = 0; i < 3; ++i)
+		if (req & (1 << i))
+			randomizePattern(i); // style: 0 RANDOM, 1 WILD, 2 SAFE
+	if (req & 8)
+		randomizePatch();
+}
+
+juce::String TB303Processor::randomizePatch()
+{
+	std::random_device rd;
+	std::mt19937 rng(rd() ^ juce::Time::getMillisecondCounter());
+	auto U = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
+	auto set = [this](const char *id, float v01) { // a value 0..1 across the parameter's own range
+		if (auto *prm = m_params.getParameter(id))
+			prm->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, v01));
+	};
+	auto pick = [&](const char *id, std::initializer_list<float> weights) -> int { // a choice, weighted; returns its index
+		auto *prm = m_params.getParameter(id);
+		if (prm == nullptr)
+			return 0;
+		const int n = int(weights.size());
+		std::discrete_distribution<int> d(weights.begin(), weights.end());
+		const int i = d(rng);
+		prm->setValueNotifyingHost(n > 1 ? float(i) / float(n - 1) : 0.0f);
+		return i;
+	};
+	// knobs: a range each that stays musical (a full sweep of everything at once is mostly noise)
+	set("cutoff", U(0.3f, 0.95f)); // never so low that the filter shuts the sound
+	set("resonance", U(0.0f, 0.92f));
+	set("envmod", U(0.0f, 1.0f));
+	set("envrange", U(0.2f, 1.0f));
+	set("decay", U(0.0f, 1.0f));
+	set("accent", U(0.0f, 1.0f));
+	set("accentdecay", U(0.0f, 0.6f));
+	set("slidetime", U(0.0f, 0.5f));
+	set("softattack", U(0.0f, 0.35f));
+	set("vcarelease", U(0.0f, 0.4f));
+	set("velocitydepth", U(0.0f, 0.7f));
+	const float subLevel = U(0.0f, 1.0f);
+	set("subwavemorph", U(0.0f, 1.0f));
+	set("subfinetune", U(0.4f, 0.6f));
+	set("fmwavemorph", U(0.0f, 1.0f));
+	set("filterfm", U(0.0f, 0.5f));
+	set("keytrack", U(0.0f, 1.0f));
+	set("overdrive", U(0.0f, 0.6f));
+	set("mutate", U(0.0f, 0.4f));
+	set("feedback", U(0.0f, 0.5f));
+	set("auxattack", U(0.0f, 1.0f));
+	set("auxdecay", U(0.0f, 1.0f));
+	set("auxvelocity", U(0.0f, 1.0f));
+	set("auxfilter", U(0.25f, 0.75f)); // bipolar: 0.5 is centre
+	set("auxvca", U(0.35f, 0.65f));
+	set("pitchenv", U(0.4f, 0.6f));
+	set("lforate", U(0.0f, 1.0f));
+	float lfoDepth = U(0.0f, 0.6f);
+	set("lfo2rate", U(0.0f, 1.0f));
+	float lfo2Depth = U(0.0f, 0.5f);
+	// switches: the classic 303 setting most of the time
+	const int wave = pick("waveform", {1, 0.3f, 1});
+	set("sublevel", wave == 1 ? U(0.75f, 1.0f) : subLevel); // SUB wave picked: the sub level is up, or there is no sound
+	pick("suboctave", {1, 2, 4, 1, 1});
+	pick("filtertype", {6, 1.5f, 1.5f});
+	if (pick("filtermode", {7, 1.5f, 1.5f}) != 0)
+		set("cutoff", U(0.35f, 0.65f)); // BP / SEM sweep the whole spectrum: keep the band where a bass note has harmonics
+	pick("filterslope", {1, 4, 1});
+	pick("resonancerange", {4, 1});
+	pick("lfowave", {1, 1, 1, 1, 1, 0.5f});
+	pick("lfomode", {3, 1});
+	if (pick("lfodest", {1, 1, 1, 1}) == 2)
+		lfoDepth = std::min(lfoDepth, 0.3f); // on the VCA a deep LFO would mute it
+	if (pick("lfo2dest", {1, 1, 1, 1}) == 2)
+		lfo2Depth = std::min(lfo2Depth, 0.3f);
+	set("lfodepth", lfoDepth);
+	set("lfo2depth", lfo2Depth);
+	pick("lfo2wave", {1, 1, 1, 1, 1, 0.5f});
+	pick("lfo2mode", {3, 1});
+	pick("sweepspeed", {1, 3, 1});
+	pick("accentsweepmode", {1, 1, 3});
+	pick("velocitydest", {1, 1, 1, 1});
+	pick("vcaattackdest", {1, 1, 1});
+	return "PATCH RANDOMIZED";
+}
+
+juce::String TB303Processor::exportPatternMidi(const juce::File &file, juce::String &info)
+{
+	int sec = m_selSection, pat = m_selPattern;
+	if (const int fw = m_fwSelected.load(); fw >= 0) {
+		sec = (fw >> 3) & 1;
+		pat = fw & 7;
+	}
+	const int group = juce::jlimit(0, 3, int(m_track->load()) / 2);
+	uint8_t nib[32];
+	m_machine.getPatternNibbles(group, sec, pat, nib);
+	struct Note { int start, len, key, velocity; bool slide; };
+	std::vector<Note> notes;
+	int steps = 16;
+	for (int i = 0; i < 16; ++i)
+		if (nib[i] == 0xe) {
+			steps = i;
+			break;
+		}
+	for (int i = 0; i < steps; ++i) {
+		const int p = nib[i];
+		if (p > 12) // F is a rest (D marks triplet mode in step 15: its time base is not exported)
+			continue;
+		const int flags = nib[16 + i];
+		const bool prevSlide = !notes.empty() && notes.back().start + notes.back().len == i && notes.back().slide;
+		if (prevSlide && notes.back().key == p + 36 + ((flags & 2) ? 12 : 0) - ((flags & 1) ? 12 : 0)) { // a tie: the same note goes on
+			notes.back().len += 1;
+			notes.back().slide = (flags & 8) != 0;
+			continue;
+		}
+		notes.push_back({i, 1, 36 + p + ((flags & 2) ? 12 : 0) - ((flags & 1) ? 12 : 0), (flags & 4) ? 127 : 90, (flags & 8) != 0});
+	}
+	if (notes.empty() || steps == 0)
+		return "THIS PATTERN IS EMPTY";
+	constexpr int kPpq = 480, kStep = kPpq / 4; // a step is a sixteenth
+	juce::MidiMessageSequence seq;
+	const double bpm = juce::jlimit(20.0, 300.0, snapshot().bpm);
+	seq.addEvent(juce::MidiMessage::tempoMetaEvent(int(60000000.0 / bpm)), 0);
+	seq.addEvent(juce::MidiMessage::timeSignatureMetaEvent(4, 4), 0);
+	seq.addEvent(juce::MidiMessage::textMetaEvent(3, "DNA-303 " + slotName({group, sec, pat})), 0);
+	for (size_t n = 0; n < notes.size(); ++n) {
+		const auto &nt = notes[n];
+		const int on = nt.start * kStep;
+		int off = (nt.start + nt.len) * kStep;
+		if (nt.slide && n + 1 < notes.size() && notes[n + 1].start == nt.start + nt.len)
+			off += kStep / 8; // SLIDE: the note runs on past the next one's start, so a synth glides (legato)
+		else
+			off -= kStep * 2 / 5; // a normal note: gate closes before the next step
+		seq.addEvent(juce::MidiMessage::noteOn(1, nt.key, uint8_t(nt.velocity)), on);
+		seq.addEvent(juce::MidiMessage::noteOff(1, nt.key), off);
+	}
+	seq.addEvent(juce::MidiMessage::endOfTrack(), steps * kStep);
+	seq.updateMatchedPairs();
+	juce::MidiFile mf;
+	mf.setTicksPerQuarterNote(kPpq);
+	mf.addTrack(seq);
+	file.deleteFile();
+	juce::FileOutputStream out(file);
+	if (!out.openedOk() || !mf.writeTo(out))
+		return "CAN'T WRITE THE FILE";
+	info = juce::String(int(notes.size())) + " NOTES, PATTERN " + slotName({group, sec, pat});
+	return {};
+}
+
 juce::String TB303Processor::undoRandom()
 {
 	const juce::SpinLock::ScopedLockType lock(m_queueLock);
@@ -777,17 +955,18 @@ void TB303Processor::writePattern(int group, int section, int pattern, const std
 void TB303Processor::polyNoteOn(int note, int velocity)
 {
 	int pick = -1;
-	for (int i = 0; i < 4 && pick < 0; ++i)
+	const int nv = polyVoiceCount();
+	for (int i = 0; i < nv && pick < 0; ++i)
 		if (m_slotNote[i] == note)
 			pick = i;
 	if (pick < 0) {
-		for (int i = 0; i < 4; ++i)
+		for (int i = 0; i < nv; ++i)
 			if (m_slotNote[i] < 0 && (pick < 0 || m_slotAge[i] < m_slotAge[pick]))
 				pick = i;
 	}
 	if (pick < 0) {
 		pick = 0;
-		for (int i = 1; i < 4; ++i)
+		for (int i = 1; i < nv; ++i)
 			if (m_slotAge[i] < m_slotAge[pick])
 				pick = i;
 	}
@@ -823,7 +1002,16 @@ void TB303Processor::updateExtras()
 	for (size_t k = 0; k < 3; ++k) {
 		auto &d = m_polyMidi[k + 1];
 		auto &ex = m_extra[k];
-		const auto lines = d.lines();
+		auto lines = d.lines();
+		if (lines.gate) {
+			m_extraDroneNote[k] = lines.note;
+			m_extraDroneValid[k] = true;
+		}
+		if (m_droneOn && !lines.gate && m_extraDroneValid[k]) { // DRONE: this voice holds its last note
+			lines.gate = true;
+			lines.note = m_extraDroneNote[k];
+			lines.accent = lines.slide = false;
+		}
 		ex.voice.setLines(lines, d.triggers(), d.velocity(), true);
 		ex.gate = lines.gate;
 		if (lines.gate) {
@@ -973,8 +1161,7 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 	}
 	m_voice.setControls(controls);
 	{
-		auto ec = controls;
-		ec.drone = false; // DRONE belongs to the first voice
+		auto ec = controls; // DRONE holds every POLY voice
 		for (auto &ex : m_extra)
 			ex.voice.setControls(ec);
 	}
@@ -1052,7 +1239,32 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 		}
 	}
 	m_lfoBpm = hostBpm;
+	{ // pattern generator triggers from the host (rising edge)
+		int req = 0;
+		const bool primed = m_genPrimed.exchange(true);
+		for (int i = 0; i < 4; ++i) {
+			const float v = m_genParam[i] ? m_genParam[i]->load() : 0.0f;
+			if (!primed) {
+				m_genPrev[i] = v;
+				continue;
+			}
+			if (v > 0.5f && m_genPrev[i] <= 0.5f) {
+				req |= 1 << i;
+				m_genFlash[size_t(i)].store(true);
+			}
+			m_genPrev[i] = v;
+		}
+		if (req != 0) {
+			m_genRequest.fetch_or(req);
+			triggerAsyncUpdate();
+		}
+	}
 	const bool synced = m_sync->load() > 0.5f && hostPlaying;
+	// TIME DIV: the pattern generator runs at this multiple of the tempo (knob or host): half time, double
+	// time and the in-between triplet and dotted feels. The LFOs keep the plain tempo.
+	const double timeDiv = timeDivFactor();
+	bpm *= timeDiv;
+	ppq *= timeDiv;
 
 	// Host DIN-SYNC: model the 303's RUN/clock input timing rather than deriving a raw
 	// 50%-duty clock directly from PPQ. The firmware polls at TM2's interrupt period.
@@ -1094,6 +1306,16 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 	auto midiIt = midi.cbegin();
 	int done = 0;
 	bool linesDirty = std::exchange(m_linesStale, false); // a loaded board's lines to the voice
+	if (polyVoiceCount() != m_polyVoices) { // the voice count changed: everything let go
+		m_polyVoices = polyVoiceCount();
+		if (m_polyOn) // voices no longer in use let go of their notes (they ring out; nothing is cut)
+			for (int i = m_polyVoices; i < 4; ++i)
+				if (m_slotNote[i] >= 0) {
+					m_polyMidi[i].noteOff(m_slotNote[i]);
+					m_slotNote[i] = -1;
+					m_slotAge[i] = ++m_polyClock;
+				}
+	}
 	if ((m_poly->load() > 0.5f) != m_polyOn) { // POLY switched: everything let go
 		m_polyOn = !m_polyOn;
 		m_midi.allNotesOff();
@@ -1129,7 +1351,7 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 		}
 		// 24 ppqn clock, high for the first half of each period: the host's as DIN sync, or the
 		// internal one, which runs while stopped too (the DIN jack only switches between them).
-		const bool internalClock = m_clock.advance(1.0 / m_rate, knobBpm, m_internalRun);
+		const bool internalClock = m_clock.advance(1.0 / m_rate, knobBpm * timeDiv, m_internalRun);
 		bool clock = internalClock && !masterIdle;
 		if (synced) {
 			const double at = ppq + i * perSample;
@@ -1284,6 +1506,7 @@ void TB303Processor::getStateInformation(juce::MemoryBlock &destData)
 
 void TB303Processor::setStateInformation(const void *data, int sizeInBytes)
 {
+	m_genPrimed.store(false);
 	if (auto xml = getXmlFromBinary(data, sizeInBytes)) {
 		if (!xml->hasTagName(m_params.state.getType()))
 			return;

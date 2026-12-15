@@ -86,6 +86,31 @@ package() { # id
 		pkgs+=(--package "$stage/pkgs/app.pkg")
 	fi
 
+	# DNA-303: the bundled presets (presets/<id>/*.ro303). The package puts them in a shared folder and
+	# its postinstall copies them into the installing user's Lemus preset folder, never overwriting a
+	# preset that is already there.
+	if [[ -d $ROOT/presets/$id ]]; then
+		mkdir -p "$stage/presets-root/Library/Application Support/Lemus/Presets-$id" "$stage/scripts"
+		cp "$ROOT"/presets/"$id"/*.ro303 "$stage/presets-root/Library/Application Support/Lemus/Presets-$id/"
+		[[ -f $ROOT/presets/$id/categories.txt ]] && cp "$ROOT/presets/$id/categories.txt" "$stage/presets-root/Library/Application Support/Lemus/Presets-$id/"
+		cat > "$stage/scripts/postinstall" <<EOS
+#!/bin/bash
+user=\$(stat -f%Su /dev/console)
+home=\$(dscl . -read "/Users/\$user" NFSHomeDirectory | awk '{print \$2}')
+dest="\$home/Library/Application Support/Lemus/Presets/$id"
+src="/Library/Application Support/Lemus/Presets-$id"
+mkdir -p "\$dest"
+cp -n "\$src"/*.ro303 "\$dest"/ 2>/dev/null
+cp -n "\$src"/categories.txt "\$dest"/ 2>/dev/null
+chown -R "\$user" "\$home/Library/Application Support/Lemus" 2>/dev/null
+exit 0
+EOS
+		chmod +x "$stage/scripts/postinstall"
+		pkgbuild --root "$stage/presets-root" --scripts "$stage/scripts" --identifier "org.lemusdev.$id.presets" \
+			--version "$VERSION" --install-location / "$stage/pkgs/presets.pkg"
+		pkgs+=(--package "$stage/pkgs/presets.pkg")
+	fi
+
 	mkdir -p "$DIST"
 	local pkg=$DIST/$name-$VERSION-mac.pkg
 	local sign=()

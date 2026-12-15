@@ -1,7 +1,8 @@
 ; Inno Setup script for the DNA-303 Windows installer. Built by .github/workflows/dna303-windows-installer.yml
 ; Pass /DAppVersion=x.y.z /DStageDir=<folder holding the .vst3 folder, .exe, README, LICENSE, NOTICES> /DOutDir=<folder>
+; Optional: /DPresetsDir=<folder of .ro303 presets> adds them to %APPDATA%\Lemus\Presets\tb303 (never overwrites a preset that is already there).
 #ifndef AppVersion
-  #define AppVersion "0.2.8"
+  #define AppVersion "0.4.0"
 #endif
 #define PluginName "ro-mono-303"
 [Setup]
@@ -32,6 +33,10 @@ Source: "{#StageDir}\{#PluginName}.exe"; DestDir: "{app}"; Components: app; Flag
 Source: "{#StageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef PresetsDir
+Source: "{#PresetsDir}\*.ro303"; DestDir: "{userappdata}\Lemus\Presets\tb303"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#PresetsDir}\categories.txt"; DestDir: "{userappdata}\Lemus\Presets\tb303"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
+#endif
 [Icons]
 Name: "{group}\DNA-303"; Filename: "{app}\{#PluginName}.exe"; Components: app
 [Code]

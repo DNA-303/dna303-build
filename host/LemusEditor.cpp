@@ -17,6 +17,12 @@ namespace col = lemus::style::colours;
 // What the plugin calls itself on screen (the plugin's registered name is unchanged).
 const juce::String kProductName = "DNA-303";
 
+const juce::String kAuthorNote =
+    "Thank you to lemusdev.org for creating the foundation that made this build possible.\n\n"
+    "My source code and presets are available through the link below, in my Dropbox. Updates and new presets will be posted there too.\n\n"
+    "The goal is to optimize and expand the DNA-303, so take this build and mold it into whatever you like, with respect.\n\n"
+    "If you like this plugin and would like to support future projects, a link to a financial outlet will be added in the future.\n\n"
+    "Thank you for your interest in my plugin. Have fun! :)";
 const juce::String kDisclaimer = "Machine names identify the original equipment and are trademarks of their owners. "
                                  "DNA-303 is not affiliated with or endorsed by them.";
 
@@ -356,7 +362,7 @@ public:
 		setLookAndFeel(&m_look.get());
 		const auto folder = lemus::romfolder::location(m.id);
 		m_text = kProductName + " " + JucePlugin_VersionString + (juce::String(LEMUS_STAGE).isNotEmpty() ? " " LEMUS_STAGE : "") + "\n" + m.name + " emulation (" + m.description + ")\nFree software under the GNU AGPLv3.\n\n" +
-		         "ROM folder: " + shortPath(folder) + "\n\n" + (notes.isNotEmpty() ? notes + "\n\n" : juce::String()) + kDisclaimer;
+		         "ROM folder: " + shortPath(folder) + "\n\n" + (notes.isNotEmpty() ? notes + "\n\n" : juce::String()) + kDisclaimer + "\n\n" + kAuthorNote;
 
 		// The ROM folder holds the ROMs and the artwork packs, wherever it is.
 		m_folder.setButtonText("Show ROM folder");
@@ -375,8 +381,8 @@ public:
 		m_support.setURL(juce::URL(site + "/support"));
 		m_forum.setButtonText("Forum");
 		m_forum.setURL(juce::URL(LEMUS_FORUM));
-		m_source.setButtonText("Source code");
-		m_source.setURL(juce::URL(LEMUS_SOURCE));
+		m_source.setButtonText("source code, presets and more.");
+		m_source.setURL(juce::URL("https://www.dropbox.com/scl/fo/qp0dc1lxyo3xgitd418wh/AKu6B9lqZ1PpGaItNjfChBM?rlkey=1agsn0mr0yxmqnekvd763l1gp&st=ppp4mb2b&dl=0"));
 		m_links.addArray({&m_source});
 		for (auto *b : m_links) {
 			b->setFont(mono(13.0f), false, juce::Justification::centredLeft);
@@ -1268,7 +1274,7 @@ private:
 		}
 
 		float y = pad;
-		y += text(juce::String(JucePlugin_Name) + " " + m_release.version + " is out", mono(16.0f, true), col::ink, pad, y, iw) + 6;
+		y += text("DNA-303 " + m_release.version + " is out", mono(16.0f, true), col::ink, pad, y, iw) + 6;
 		y += text(juce::String("You have ") + JucePlugin_VersionString + ".", mono(13.0f), col::inkSoft, pad, y, iw) + 16;
 
 		if (m_release.changes.empty()) {
@@ -1867,14 +1873,16 @@ private:
 // The preset page: every preset of the machine with its label, a row of category chips to filter
 // by, and the actions (save, label, rename...) along the bottom. Same pixel look as the pop-up
 // list; click a preset to load it, Escape or a click outside closes the page.
+const char *const kFavFilter = "*FAVES*";
 const char *const kCategories[] = {"BASS", "LEAD", "ACID", "ARP", "PAD", "KEYS", "DRUMS", "FX", "SEQ", "OTHER"};
 
 class PresetPage final : public juce::Component {
 public:
 	struct Entry {
 		juce::String name, cat;
+		bool fav = false;
 	};
-	enum Cmd { kSave = 1, kSaveAs, kLabel, kRename, kDelete, kImport, kFolder, kLoadBase = 1000, kDeleteBase = 3000 };
+	enum Cmd { kSave = 1, kSaveAs, kLabel, kRename, kDelete, kImport, kFolder, kRandom, kLoadBase = 1000, kDeleteBase = 3000 };
 
 	PresetPage(std::vector<Entry> entries, juce::String current, juce::String filter, int width, int height)
 	    : m_entries(std::move(entries)), m_current(std::move(current)), m_filter(std::move(filter))
@@ -1886,6 +1894,8 @@ public:
 
 	// Called when a preset is dropped on a category chip: (preset name, category). The page stays open.
 	std::function<void(const juce::String &, const juce::String &)> onDrop;
+	// Called when a star is clicked: (preset name, now a favourite?).
+	std::function<void(const juce::String &, bool)> onFav;
 
 	int chosen() const { return m_chosen; }
 	juce::String filter() const { return m_filter; }
@@ -1910,10 +1920,13 @@ public:
 		drawButton(g, m_close, "X", false, m_hover == kHitClose);
 		px::drawDots(g, kPad, m_titleY + 26, getWidth() - 2 * kPad, kUnit, px::grey);
 		for (size_t i = 0; i < m_chips.size(); ++i) {
-			const bool on = (i == 0 && m_filter.isEmpty()) || (i > 0 && m_filter == kCategories[i - 1]);
-			const bool target = m_dragging && i > 0 && m_dropChip == int(i);
-			drawButton(g, m_chips[i], i == 0 ? "ALL" : kCategories[i - 1], on || target, m_hover == kHitChip + int(i) && !m_dragging);
-			if (m_dragging && i > 0 && !target) {
+			const bool isCat = i >= 2 && i < m_chips.size() - 1;
+			const bool isSort = i == m_chips.size() - 1;
+			const bool on = (i == 0 && m_filter.isEmpty()) || (i == 1 && m_filter == kFavFilter) || (isCat && m_filter == kCategories[i - 2]) || (isSort && m_sortLabel);
+			const bool target = m_dragging && isCat && m_dropChip == int(i);
+			const juce::String text = i == 0 ? "ALL" : i == 1 ? "FAVES" : isSort ? (m_sortLabel ? "BY LABEL" : "A-Z") : juce::String(kCategories[i - 2]);
+			drawButton(g, m_chips[i], text, on || target, m_hover == kHitChip + int(i) && !m_dragging);
+			if (m_dragging && isCat && !target) {
 				g.setColour(px::warn);
 				g.drawRect(m_chips[i].expanded(2), 1); // every label is a place to drop
 			}
@@ -1933,7 +1946,7 @@ public:
 					break;
 				const auto &e = m_entries[size_t(m_shown[size_t(k)])];
 				auto r = rowRect(row);
-				const bool hov = m_hover == kHitRow + k || m_hover == kHitDel + k;
+const bool hov = m_hover == kHitRow + k || m_hover == kHitDel + k || m_hover == kHitStar + k;
 				if (hov) {
 					g.setColour(px::white);
 					g.fillRect(r);
@@ -1944,8 +1957,14 @@ public:
 					px::drawBox(g, x, 2, xh ? px::warn : (hov ? px::white : px::black), hov ? px::black : px::grey);
 					px::drawFit(g, "X", x, kUnit, true, xh ? px::black : (hov ? px::black : px::grey), true);
 				}
-				const auto ink = hov ? px::black : px::white;
-				const bool cur = e.name == m_current;
+{ // the star next to the X: a favourite is lit
+	auto st = r.removeFromRight(kDelWidth).reduced(2, 3);
+	const bool sh = m_hover == kHitStar + k;
+	px::drawBox(g, st, 2, (sh || hov) ? px::white : px::black, e.fav ? px::warn : (hov ? px::black : px::grey));
+	px::drawFit(g, e.fav ? "*" : "+", st, kUnit, true, e.fav ? px::warn : ((sh || hov) ? px::black : px::grey), true);
+}
+const auto ink = hov ? px::black : px::white;
+const bool cur = e.name == m_current;
 				if (cur)
 					px::drawIcon(g, px::Icon::Tick, {r.getX() + 6, r.getY(), 18, r.getHeight()}, kUnit, ink);
 				const int tagW = px::textWidth(e.cat.isEmpty() ? "-" : e.cat, kUnit, true) + 2 * kPad;
@@ -1955,7 +1974,7 @@ public:
 			}
 		}
 		px::drawDots(g, kPad, m_actionsTop - 6, getWidth() - 2 * kPad, kUnit, px::grey);
-		static const char *labels[] = {"SAVE", "SAVE AS", "LABEL", "RENAME", "DELETE", "IMPORT", "FOLDER"};
+		static const char *labels[] = {"SAVE", "SAVE AS", "LABEL", "RENAME", "DELETE", "IMPORT", "FOLDER", "RANDOM"};
 		for (size_t i = 0; i < m_actions.size(); ++i)
 			drawButton(g, m_actions[i], labels[i], false, m_hover == kHitAction + int(i), (i == 2 || i == 3 || i == 4) && m_current.isEmpty());
 		if (m_dragging && m_dragRow >= 0) { // the preset being carried
@@ -1981,7 +2000,7 @@ public:
 			if (m_dragging) {
 				m_dragPos = e.getPosition();
 				const int h = hitAt(e.getPosition());
-				m_dropChip = h >= kHitChip + 1 && h < kHitRow ? h - kHitChip : -1;
+m_dropChip = h >= kHitChip + 2 && h < kHitChip + int(m_chips.size()) - 1 ? h - kHitChip : -1;
 				repaint();
 				return;
 			}
@@ -1996,9 +2015,9 @@ public:
 			const int row = m_dragRow, chip = m_dropChip;
 			m_dragging = false;
 			m_dragRow = m_dropChip = m_pressed = -1;
-			if (chip >= 1 && row >= 0 && row < int(m_shown.size())) {
-				auto &entry = m_entries[size_t(m_shown[size_t(row)])];
-				entry.cat = kCategories[chip - 1];
+if (chip >= 2 && row >= 0 && row < int(m_shown.size())) {
+auto &entry = m_entries[size_t(m_shown[size_t(row)])];
+entry.cat = kCategories[chip - 2];
 				if (onDrop)
 					onDrop(entry.name, entry.cat);
 				rebuild(); // the list may be filtered: the preset leaves it if it moved elsewhere
@@ -2057,7 +2076,7 @@ public:
 
 private:
 	static constexpr int kUnit = 2, kBorder = 2, kPad = 12, kRow = 26, kButton = 26;
-	static constexpr int kHitClose = 5000, kHitChip = 5100, kHitRow = 6000, kHitAction = 9000, kHitDel = 20000, kDelWidth = 30;
+	static constexpr int kHitClose = 5000, kHitChip = 5100, kHitRow = 6000, kHitAction = 9000, kHitDel = 20000, kHitStar = 30000, kDelWidth = 30;
 
 	void drawButton(juce::Graphics &g, juce::Rectangle<int> r, const juce::String &text, bool on, bool hover, bool dim = false) const
 	{
@@ -2101,17 +2120,30 @@ private:
 	{
 		m_shown.clear();
 		for (size_t i = 0; i < m_entries.size(); ++i)
-			if ((m_filter.isEmpty() || m_entries[i].cat == m_filter) && (m_query.isEmpty() || m_entries[i].name.containsIgnoreCase(m_query)))
+if ((m_filter.isEmpty() || (m_filter == kFavFilter ? m_entries[i].fav : m_entries[i].cat == m_filter)) && (m_query.isEmpty() || m_entries[i].name.containsIgnoreCase(m_query)))
 				m_shown.push_back(int(i));
-		const int w = getWidth(), h = getHeight();
-		m_titleY = kBorder;
+if (m_sortLabel) { // grouped by label (BASS first ... unlabelled last), A-Z inside each group
+	auto rank = [this](int i) {
+		for (int c = 0; c < int(sizeof(kCategories) / sizeof(kCategories[0])); ++c)
+			if (m_entries[size_t(i)].cat == kCategories[c])
+				return c;
+		return 99;
+	};
+	std::stable_sort(m_shown.begin(), m_shown.end(), [&](int a, int b) {
+		const int ra = rank(a), rb = rank(b);
+		return ra != rb ? ra < rb : m_entries[size_t(a)].name.compareIgnoreCase(m_entries[size_t(b)].name) < 0;
+	});
+}
+const int w = getWidth(), h = getHeight();
+m_titleY = kBorder;
 		m_close = {w - kPad - 30, m_titleY + 4, 30, 24};
-		std::vector<juce::String> chipLabels{"ALL"};
-		for (auto *c : kCategories)
-			chipLabels.push_back(c);
+std::vector<juce::String> chipLabels{"ALL", "FAVES"};
+for (auto *c : kCategories)
+	chipLabels.push_back(c);
+chipLabels.push_back(m_sortLabel ? "BY LABEL" : "A-Z");
 		int chipsBottom = 0;
 		m_chips = flow(chipLabels, m_titleY + 34, w, chipsBottom);
-		std::vector<juce::String> actionLabels{"SAVE", "SAVE AS", "LABEL", "RENAME", "DELETE", "IMPORT", "FOLDER"};
+		std::vector<juce::String> actionLabels{"SAVE", "SAVE AS", "LABEL", "RENAME", "DELETE", "IMPORT", "FOLDER", "RANDOM"};
 		int actionsBottom = 0;
 		auto acts = flow(actionLabels, 0, w, actionsBottom);
 		const int actionsHeight = actionsBottom;
@@ -2139,7 +2171,7 @@ private:
 		if (m_listArea.contains(p)) {
 			const int k = m_first + (p.y - m_listArea.getY()) / kRow;
 			if (k < int(m_shown.size()))
-				return p.x >= m_listArea.getRight() - kDelWidth ? kHitDel + k : kHitRow + k;
+return p.x >= m_listArea.getRight() - kDelWidth ? kHitDel + k : p.x >= m_listArea.getRight() - 2 * kDelWidth ? kHitStar + k : kHitRow + k;
 		}
 		return -1;
 	}
@@ -2164,13 +2196,22 @@ private:
 	{
 		if (h == kHitClose) {
 			exitModalState(0);
-		} else if (h >= kHitDel) {
-			m_chosen = kDeleteBase + m_shown[size_t(h - kHitDel)];
+} else if (h >= kHitStar) {
+	auto &e = m_entries[size_t(m_shown[size_t(h - kHitStar)])];
+	e.fav = !e.fav;
+	if (onFav)
+		onFav(e.name, e.fav);
+	rebuild();
+} else if (h >= kHitDel) {
+m_chosen = kDeleteBase + m_shown[size_t(h - kHitDel)];
 			exitModalState(1);
 		} else if (h >= kHitChip && h < kHitRow) {
-			const int i = h - kHitChip;
-			m_filter = i == 0 ? juce::String() : juce::String(kCategories[i - 1]);
-			m_first = 0;
+const int i = h - kHitChip;
+if (i == int(m_chips.size()) - 1)
+	m_sortLabel = !m_sortLabel;
+else
+	m_filter = i == 0 ? juce::String() : i == 1 ? juce::String(kFavFilter) : juce::String(kCategories[i - 2]);
+m_first = 0;
 			rebuild();
 		} else if (h >= kHitRow && h < kHitAction) {
 			m_chosen = kLoadBase + m_shown[size_t(h - kHitRow)];
@@ -2188,8 +2229,8 @@ private:
 	juce::Rectangle<int> m_close, m_listArea, m_searchBox;
 	juce::String m_query;
 	int m_titleY = 0, m_actionsTop = 0, m_first = 0, m_hover = -1, m_pressed = -1, m_chosen = -1;
-	bool m_dragging = false;
-	int m_dragRow = -1, m_dropChip = -1;
+bool m_dragging = false, m_sortLabel = false;
+int m_dragRow = -1, m_dropChip = -1;
 	juce::Point<int> m_dragPos;
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PresetPage)
@@ -2566,7 +2607,7 @@ private:
 		std::function<void()> tick;
 		void timerCallback() override { if (tick) tick(); }
 	};
-	ThanksTimer m_thanksTimer;
+	ThanksTimer m_thanksTimer, m_marqueeTimer;
 	juce::uint32 m_thanksStart = 0;
 	int m_thanksMs = -1;
 
@@ -2580,7 +2621,7 @@ private:
 
 	void showRelease()
 	{
-		m_release = {}; // no update notices
+		m_release = lemus::updates::newer(); // news from the author's Dropbox file (Updates.cpp)
 		m_update.setButtonText(juce::String(JucePlugin_Name) + " " + m_release.version + " is out");
 		m_update.setVisible(!m_pixel && m_release.version.isNotEmpty());
 		resized();
@@ -2618,7 +2659,8 @@ private:
 		// The ROMs it runs without.
 		juce::StringArray notes{m_info.credits, m_proc.romNote()}; // credits first (recordings the model is fitted to)
 		notes.removeEmptyStrings();
-		launchAt(std::make_unique<AboutBox>(m_info, notes.joinIntoString("\n\n")), anchorOf(m_about));
+		// Scrolls when the plugin is too short to show all of it, so nothing is cut off.
+		launchAt(std::make_unique<Scroller>(std::make_unique<AboutBox>(m_info, notes.joinIntoString("\n\n")), getParentHeight() - getHeight() - 40), anchorOf(m_about));
 	}
 	void showRoms()
 	{
@@ -2660,7 +2702,7 @@ private:
 		right = m_r.menu.getX() - gap;
 		m_r.update = {};
 		if (m_release.version.isNotEmpty()) {
-			const int w = px::textWidth("UPDATE", kUnit, true) + 16;
+			const int w = px::textWidth("UPDATE", kUnit, true) + 20; // stout: just room for the round ends
 			m_r.update = {right - w, y, w, h};
 			right = m_r.update.getX() - gap;
 		}
@@ -2688,39 +2730,98 @@ private:
 		px::drawIcon(g, px::Icon::Down, {m_r.field.getRight() - 28, m_r.field.getY(), 22, m_r.field.getHeight()}, kUnit, px::white);
 
 		if (!m_r.update.isEmpty()) {
-			px::drawBox(g, m_r.update, kUnit, m_hit == Hit::Update ? px::hover : px::black, px::warn);
-			px::drawFit(g, "UPDATE", m_r.update, kUnit, true, px::warn, true);
+			// A Dr. Mario style capsule in chunky 8-bit pixels: round ends, an orange half and a white half, a shine on each.
+			const int cell = 4, cols = m_r.update.getWidth() / cell, rows = m_r.update.getHeight() / cell;
+			const juce::Rectangle<int> r = m_r.update;
+			const int ox = r.getX() + (r.getWidth() - cols * cell) / 2, oy = r.getY() + (r.getHeight() - rows * cell) / 2;
+			const bool hov = m_hit == Hit::Update;
+			const juce::Colour orange(hov ? 0xffffa23c : 0xffff8412), cream(hov ? 0xfffff4e8 : 0xffffffff), edge(0xffb34a00), shineOrange(0xffffd9ae), shineWhite(0xffe2e2e2);
+			const int mid = cols / 2;
+			auto rowSpan = [&](int row, int shrink, int &c0, int &c1) { // the round ends, a cell at a time
+				const float half = rows * 0.5f - float(shrink), dy = float(row) + 0.5f - rows * 0.5f;
+				if (std::abs(dy) >= half)
+					return false;
+				const int inset = juce::roundToInt(float(shrink) + half - std::sqrt(half * half - dy * dy));
+				c0 = inset;
+				c1 = cols - inset;
+				return c1 > c0;
+			};
+			auto cellsAt = [&](int row, int c0, int c1, juce::Colour c) {
+				if (c1 > c0) {
+					g.setColour(c);
+					g.fillRect(ox + c0 * cell, oy + row * cell, (c1 - c0) * cell, cell);
+				}
+			};
+			for (int row = 0; row < rows; ++row) {
+				int c0 = 0, c1 = 0;
+				if (rowSpan(row, 0, c0, c1))
+					cellsAt(row, c0, c1, edge); // the outline
+				if (rowSpan(row, 1, c0, c1)) {
+					cellsAt(row, c0, juce::jmin(mid, c1), orange);
+					cellsAt(row, juce::jmax(mid, c0), c1, cream);
+					if (row == 1) {
+						cellsAt(row, 2, 3, shineOrange);
+						cellsAt(row, mid + 1, mid + 2, shineWhite);
+					}
+				}
+			}
+			px::drawFit(g, "UPDATE", r, kUnit, true, juce::Colour(0xff1a0c00), true);
 		}
 		g.setColour(m_hit == Hit::Menu ? px::warn.brighter(0.25f) : px::warn);
 		g.fillRect(m_r.menu);
 		px::drawFit(g, "MENU", m_r.menu, kUnit, true, px::black, true);
 
-		if (m_thanksMs >= 0 && m_thanksMs < kThanksLength) {
-			// THANK YOU! types itself in, then every letter hops in a wave and the colours blink.
+		if (m_hit == Hit::Update && m_release.version.isNotEmpty()) {
+			// Hovering UPDATE: what changed, scrolling past in the status area like an arcade marquee.
+			juce::String text = "NEW " + m_release.version + ":  ";
+			for (const auto &c : m_release.changes)
+				for (const auto &n : c.notes)
+					text << n.toUpperCase() << "   *   ";
+			if (m_release.changes.empty())
+				text << "CLICK TO SEE WHAT'S NEW   *   ";
+			const int tw = px::textWidth(text, kUnit, true);
+			const auto area = m_r.status;
+			juce::Graphics::ScopedSaveState keep(g);
+			g.reduceClipRegion(area);
+			if (tw <= area.getWidth()) {
+				px::drawText(g, text, area.getX(), area.getCentreY() - 7, kUnit, true, px::white);
+			} else {
+				const int off = int((juce::Time::getMillisecondCounter() / 25) % juce::uint32(tw));
+				px::drawText(g, text, area.getX() - off, area.getCentreY() - 7, kUnit, true, px::white);
+				px::drawText(g, text, area.getX() - off + tw, area.getCentreY() - 7, kUnit, true, px::white);
+			}
+		} else if (m_thanksMs >= 0 && m_thanksMs < kThanksLength) {
+			// Arcade style: white pixel letters pop in one by one, then a pixel coin spins on each side.
 			const juce::String text = "THANK YOU!";
-			const int typed = juce::jmin(text.length(), m_thanksMs / 70 + 1);
+			const int typed = juce::jmin(text.length(), m_thanksMs / 80 + 1);
 			const int unit = 3;
 			int x = m_r.status.getX() + 4;
 			const int baseY = m_r.status.getCentreY() - (7 * unit) / 2;
-			for (int i = 0; i < typed; ++i) {
-				const auto ch = text.substring(i, i + 1);
-				float hop = 0.0f;
-				if (m_thanksMs > text.length() * 70 + 150) {
-					const float t = float(m_thanksMs) / 140.0f - float(i) * 0.7f;
-					hop = std::max(0.0f, std::sin(t)) * 6.0f;
-				}
-				const bool alt = ((m_thanksMs / 180) + i) % 2 == 0;
-				px::drawText(g, ch, x, baseY - int(hop), unit, true, alt ? px::warn : px::white);
-				x += px::textWidth(ch, unit, true) + unit;
-			}
-			if (typed == text.length() && (m_thanksMs / 220) % 2 == 0) { // a little pixel heart
-				g.setColour(px::warn);
-				static const char *heart[] = {".#.#.", "#####", "#####", ".###.", "..#.."};
+			auto coin = [&](int cx, int frame) { // 4 frames of a spinning coin, 5 rows high
+				static const char *f[4][5] = {{".###.", "#####", "#####", "#####", ".###."},
+				                              {"..##.", ".###.", ".###.", ".###.", "..##."},
+				                              {"..#..", "..#..", "..#..", "..#..", "..#.."},
+				                              {".##..", ".###.", ".###.", ".###.", ".##.."}};
+				g.setColour(px::white);
 				for (int r = 0; r < 5; ++r)
 					for (int c = 0; c < 5; ++c)
-						if (heart[r][c] == '#')
-							g.fillRect(x + 10 + c * 3, baseY + r * 3, 3, 3);
+						if (f[frame][r][c] == '#')
+							g.fillRect(cx + c * unit, baseY + 2 + r * unit, unit, unit);
+			};
+			const bool done = typed == text.length();
+			const int frame = (m_thanksMs / 110) % 4;
+			if (done)
+				coin(x, frame);
+			x += done ? 5 * unit + 8 : 0;
+			for (int i = 0; i < typed; ++i) {
+				const auto ch = text.substring(i, i + 1);
+				const int age = m_thanksMs - i * 80; // a letter drops in from above, then settles
+				const int drop = age < 120 ? (120 - age) / 8 : 0;
+				px::drawText(g, ch, x, baseY - drop, unit, true, px::white);
+				x += px::textWidth(ch, unit, true) + unit;
 			}
+			if (done)
+				coin(x + 8, (frame + 2) % 4);
 		} else if (m_flash.isNotEmpty()) {
 			px::drawFit(g, m_flash, m_r.status, kUnit, false, m_flashBad ? px::warn : px::white);
 		} else if (!m_without.empty()) {
@@ -2747,6 +2848,12 @@ private:
 		if (h == m_hit)
 			return;
 		m_hit = h;
+		if (h == Hit::Update) { // the hover text scrolls: repaint steadily while it shows
+			m_marqueeTimer.tick = [this] { repaint(); };
+			m_marqueeTimer.startTimerHz(30);
+		} else {
+			m_marqueeTimer.stopTimer();
+		}
 		setMouseCursor(h == Hit::None ? juce::MouseCursor::NormalCursor : juce::MouseCursor::PointingHandCursor);
 		repaint();
 	}
@@ -2893,7 +3000,21 @@ private:
 		writeCategories(cats);
 	}
 
-	// A menu of the categories for the current preset (or NO LABEL).
+// ---- favourites: favorites.txt next to the presets, one preset name per line. ----
+juce::File favFile() const { return presetFolder().getChildFile("favorites.txt"); }
+juce::StringArray readFavs() const { return juce::StringArray::fromLines(favFile().loadFileAsString()); }
+void setFav(const juce::String &name, bool on) const
+{
+	auto f = readFavs();
+	f.removeEmptyStrings();
+	f.removeString(name);
+	if (on)
+		f.add(name);
+	presetFolder().createDirectory();
+	favFile().replaceWithText(f.joinIntoString("\n") + "\n");
+}
+
+// A menu of the categories for the current preset (or NO LABEL).
 	void askLabel()
 	{
 		const auto name = m_proc.presetName();
@@ -2925,18 +3046,23 @@ private:
 		closeCallOut();
 		m_menu.reset();
 		m_page.reset();
-		const auto cats = readCategories();
-		std::vector<PresetPage::Entry> entries;
+const auto cats = readCategories();
+const auto favs = readFavs();
+std::vector<PresetPage::Entry> entries;
 		for (const auto &n : presetNames()) {
 			const auto it = cats.find(n);
-			entries.push_back({n, it == cats.end() ? juce::String() : it->second});
+entries.push_back({n, it == cats.end() ? juce::String() : it->second, favs.contains(n)});
 		}
 		const auto a = editor->getLocalArea(this, m_r.field);
 		const int w = juce::jmin(640, editor->getWidth() - 16);
 		const int top = a.getBottom() + 4;
 		const int h = juce::jlimit(180, 560, editor->getHeight() - top - 8);
 		m_page = std::make_unique<PresetPage>(std::move(entries), m_proc.presetName(), filter, w, h);
-		m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::String &name, const juce::String &cat) {
+m_page->onFav = [safe = juce::Component::SafePointer<Bar>(this)](const juce::String &name, bool on) {
+	if (safe != nullptr)
+		safe->setFav(name, on);
+};
+m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::String &name, const juce::String &cat) {
 			if (safe != nullptr) {
 				safe->setCategory(name, cat);
 				safe->notice("LABELLED " + name + " AS " + cat);
@@ -2986,6 +3112,23 @@ private:
 		case PresetPage::kDelete: askDelete(); break;
 		case PresetPage::kImport: askImport(); break;
 		case PresetPage::kFolder: showFolder(); break;
+		case PresetPage::kRandom: { // a random preset from what the page is showing (the label or FAVES chosen, else all)
+			const auto cats = readCategories();
+			const auto favs = readFavs();
+			juce::StringArray pool;
+			for (const auto &n : m_pageNames) {
+				const auto c = cats.find(n);
+				const bool ok = m_pageFilter.isEmpty() || (m_pageFilter == kFavFilter ? favs.contains(n) : (c != cats.end() && c->second == m_pageFilter));
+				if (ok && n != m_proc.presetName())
+					pool.add(n);
+			}
+			if (pool.isEmpty())
+				notice("NO OTHER PRESET TO PICK HERE", true);
+			else
+				loadPreset(pool[juce::Random::getSystemRandom().nextInt(pool.size())]);
+			showPresetPage(m_pageFilter);
+			break;
+		}
 		default: break;
 		}
 	}
@@ -3085,9 +3228,28 @@ private:
 			notice("NO PRESETS YET - USE THE SAVE BUTTON");
 			return;
 		}
-		int i = names.indexOf(m_proc.presetName());
-		i = i < 0 ? (dir > 0 ? 0 : names.size() - 1) : (i + dir + names.size()) % names.size();
-		loadPreset(names[i]);
+const auto current = m_proc.presetName();
+int i = names.indexOf(current);
+const auto cats = readCategories();
+const auto it = cats.find(current);
+const juce::String cat = (i >= 0 && it != cats.end()) ? it->second : juce::String();
+if (cat.isNotEmpty()) { // stay in this label: NEXT/PREVIOUS only visit presets of the same kind
+	int j = i;
+	for (;;) {
+		j += dir;
+		if (j < 0 || j >= names.size()) {
+			notice("THAT'S THE LAST " + cat + " - PICK ANOTHER LABEL", true);
+			return;
+		}
+		const auto c = cats.find(names[j]);
+		if (c != cats.end() && c->second == cat)
+			break;
+	}
+	loadPreset(names[j]);
+	return;
+}
+i = i < 0 ? (dir > 0 ? 0 : names.size() - 1) : (i + dir + names.size()) % names.size();
+loadPreset(names[i]);
 	}
 
 	void savePreset(const juce::String &name, bool promptLabel = true)
@@ -3177,6 +3339,10 @@ private:
 				return;
 			}
 			moveCategory(old, name);
+			if (readFavs().contains(old)) {
+				setFav(old, false);
+				setFav(name, true);
+			}
 			m_proc.setPresetName(name);
 			notice("RENAMED TO " + name);
 		});
@@ -3195,6 +3361,7 @@ private:
 				return;
 			}
 			moveCategory(name, {});
+			setFav(name, false);
 			if (m_proc.presetName() == name)
 				m_proc.setPresetName({});
 			notice("DELETED " + name);

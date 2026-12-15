@@ -14,6 +14,8 @@ If you give anyone the built plugin, you must also give them (or link them to) t
 - Sequencer extras: random patterns, LFO divisions, preset drag-and-drop, presets page, "who's controlling this?" tag.
 - Skins (incl. cotton-candy gel), DNA-303 artwork and badge, footer oscilloscope, pixel UI (host/PixelUi.h).
 - 0.3.1 "model 2" sound: knob/dial tapers, resonance whistle, accent sweep, VCA hiss, TM3 factory trim.
+- POLY voice count (2-4) and pattern TIME division switches; RANDOM/WILD/SAFE and the other switches as host parameters; footer scope; glow effects.
+- BP and SEM band-pass modes sweep about 30 Hz to 14 kHz; the 303 ladder is skipped while OTA/MOG/band-pass is selected.
 - Update checks removed.
 Original single-voice (mono) output with the old model stays bit-identical to the pre-merge DNA-303.
 

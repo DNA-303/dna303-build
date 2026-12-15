@@ -17,12 +17,12 @@
 // board model. MIDI notes play the voice directly (velocity >= 100 accents, legato slides),
 // like Roland's own software with KEYBOARD on. With SYNC on, the host transport is the DIN
 // sync input (run level and 24 ppqn clock); otherwise RUN/STOP and TEMPO run the unit.
-class TB303Processor : public juce::AudioProcessor, public lemus::ArtworkUser {
+class TB303Processor : public juce::AudioProcessor, public lemus::ArtworkUser, private juce::AsyncUpdater {
 public:
 	// rom: the CPU's 2 KB mask ROM (d650c-133.ic8); without it the machine stays silent.
 	// artwork: the panel's brand marks (host/Artwork.h), none by default.
 	explicit TB303Processor(const juce::MemoryBlock *rom, lemus::Artwork artwork = {});
-	~TB303Processor() override = default;
+	~TB303Processor() override { cancelPendingUpdate(); }
 
 	void prepareToPlay(double sampleRate, int samplesPerBlock) override;
 	void releaseResources() override {}
@@ -101,6 +101,17 @@ public:
 	// pattern keys) and returns its name, e.g. "I-A-3". undoRandom() puts back what it overwrote.
 	juce::String randomizePattern(int style = 0); // 0 RANDOM, 1 WILD (pitch everywhere), 2 SAFE (tame, near one root)
 	juce::String undoRandom();
+	// Writes the selected pattern as a standard MIDI file (one loop): notes from the pitch nibbles with
+	// DOWN/UP octaves from C2, ACCENT as a loud velocity, SLIDE as a note that overlaps the next one
+	// (legato) and a tie as one long note. Returns "" or an error; `info` names what was written.
+	juce::String exportPatternMidi(const juce::File &file, juce::String &info);
+	// PATCH RANDOM: new random values for the sound (knobs and sound switches; not volume, tuning, tempo,
+	// sync, voices, quality or the hardware trims). Message thread. Also host parameter "patchrandom".
+	juce::String randomizePatch();
+	// RANDOM / WILD / SAFE as host parameters ("genrandom", "genwild", "gensafe"): a rising edge past 0.5
+	// (an automation lane, a MIDI-mapped button, a Max for Live LFO) writes a new pattern, as the panel's
+	// buttons do. takeGenFlash lets the panel light the button that was triggered.
+	bool takeGenFlash(int i) { return m_genFlash[size_t(i)].exchange(false); }
 	// The name on the front panel's "computer controlled" line (typed by the user, kept with the state).
 	juce::String controlledBy() const { const juce::SpinLock::ScopedLockType l(m_controlLock); return m_controlledBy; }
 	void setControlledBy(const juce::String &name) { const juce::SpinLock::ScopedLockType l(m_controlLock); m_controlledBy = name; }
@@ -173,6 +184,24 @@ private:
     // MIDI driver (so each plays a mono 303 line) and notes are dealt out by polyNoteOn/Off.
     std::atomic<float> *m_poly = nullptr, *m_vcaAttack = nullptr, *m_vcaAttackDest = nullptr, *m_vcfAttack = nullptr;
     bool m_polyOn = false;
+    std::atomic<float> *m_voicesParam = nullptr, *m_timeDivParam = nullptr;
+    std::atomic<float> *m_genParam[4] = {nullptr, nullptr, nullptr, nullptr};
+    float m_genPrev[4] = {0, 0, 0, 0};
+    std::atomic<bool> m_genPrimed{false}; // the first block after prepare / a state load only takes the lane's level as read
+    std::atomic<int> m_genRequest{0};
+    std::array<std::atomic<bool>, 4> m_genFlash{};
+    void handleAsyncUpdate() override;
+    int m_polyVoices = 4;
+    float m_polyGainNow = 0.6f;
+	int m_extraDroneNote[3] = {0, 0, 0};
+	bool m_extraDroneValid[3] = {false, false, false};
+    int polyVoiceCount() const { return m_voicesParam ? juce::jlimit(2, 4, 2 + int(m_voicesParam->load() + 0.5f)) : 4; }
+    float polyGain() const { const int n = polyVoiceCount(); return n >= 4 ? 0.6f : n == 3 ? 0.7f : 0.85f; }
+    double timeDivFactor() const
+    {
+        static constexpr double kF[5] = {0.5, 2.0 / 3.0, 1.0, 1.5, 2.0};
+        return m_timeDivParam ? kF[juce::jlimit(0, 4, int(m_timeDivParam->load() + 0.5f))] : 1.0;
+    }
     tb303::MidiDriver m_polyMidi[4];
     int m_slotNote[4] = {-1, -1, -1, -1};
     uint32_t m_slotAge[4] = {};

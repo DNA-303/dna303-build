@@ -308,6 +308,7 @@ struct Voice::Impl {
 	double xPrev = 0;
 	double fPrev[4] = {0, 0, 0, 0};
 	double fPrev2[4] = {0, 0, 0, 0}; // the step before's, for the Newton start
+	bool ladderCold = false; // the 303 ladder was left out and must restart from rest
 	double ifPrev = 10e-6, ifNow = 10e-6; // ladder current, interpolated per sample
 	double lnIfPrev = std::log(10e-6), lnIfNow = std::log(10e-6); // and its log (render interpolates that)
 	HighPass hpC25;  // ladder top -> Q21 bases (in loop)
@@ -338,6 +339,7 @@ struct Voice::Impl {
 		return smoothCoef;
 	}
 	static inline double kOtaGain = 53.7, kMoogGain = 53.7, kXFc = 1.0, kOtaRange = 1.5;
+	static inline double kOtaResScale = 1.10, kMoogResScale = 1.33;
 	// Loudness: measured with a saw through the 303 low-pass and through each ladder (RMS over cutoffs
 	// 300-5000 Hz). The ladders keep more level as RESONANCE rises than the diode ladder does, so
 	// they are brought down by this many dB at the shaped resonance r (0..1).
@@ -549,6 +551,16 @@ struct Voice::Impl {
 	// Ladder ring frequency for tail current I (Hz): self-oscillation sits at w_z/sqrt(2) with
 	// w_z = I/(4 V_T C) for the 33 nF stages; the 18 nF bottom cap moves it by ~2 %.
 	static double ringHzForCurrent(double i) { return 0.692 * i / (2 * kVt * 33e-9) / (2 * kPi); }
+
+	// BP and SEM sweep the whole spectrum: the ladder's ring frequency, which the CUTOFF knob moves over
+	// about 262 Hz to 2.3 kHz at ENV MOD 0, is stretched on a log scale to about 30 Hz to 14 kHz (the envelope
+	// and accent sweeps stretch with it). The LP modes keep the 303's own range.
+	static double bandSweepHz(double ringHz)
+	{
+		constexpr double kLo = 262.0, kHi = 2300.0, kOutLo = 30.0, kOutHi = 14000.0;
+		static const double kExp = std::log(kOutHi / kOutLo) / std::log(kHi / kLo);
+		return kOutLo * std::exp(kExp * std::log(std::max(ringHz, 1.0) / kLo));
+	}
 
 	// Ladder current from the expo converter (§4.5). The cutoff pot (Thevenin vth, rth) drives
 	// I_E10 through R73 + TM3 into the reference node, one V_BE11 above node E; Q11 multiplies
@@ -1578,49 +1590,74 @@ struct Voice::Impl {
 			return false;
 		};
 
-		// Trapezoidal step, Newton on u1..u4, starting from an Adams-Bashforth step (about one
-		// iteration fewer than starting from u; the tolerance is the same). Every sample measured
-		// over the controls' extremes converges within 5 iterations (tools/corners; the cap was 6).
-		// The safety net, should one not: the sample again from where it started in 2, then 4, 8
-		// and 16 steps, with its inputs (x_in, the ladder current, the feedback chain's high-passes)
-		// held across it, each step's Newton starting from an Euler, then an Adams-Bashforth, step.
-		double un[4], tc[5];
-		for (int i = 0; i < 4; ++i)
-			un[i] = u[i] + h * (1.5 * fPrev[i] - 0.5 * fPrev2[i]);
-		int iterations = 0;
-		bool converged = step(u, fPrev, h, un, tc, iterations);
-		if (!converged) {
-			++stats[kSolverLadder].retried;
-			for (int parts = 2; parts <= kLadderMaxParts && !converged; parts *= 2) {
-				const double hs = h / parts;
-				double us[4], fs[4], fsPrev[4];
-				std::copy(u, u + 4, us);
-				std::copy(fPrev, fPrev + 4, fs);
-				// Until a step fails; the last try goes on to the sample's end regardless.
-				converged = true;
-				for (int k = 0; k < parts && (converged || parts == kLadderMaxParts); ++k) {
-					for (int i = 0; i < 4; ++i)
-						un[i] = us[i] + hs * (k == 0 ? fs[i] : 1.5 * fs[i] - 0.5 * fsPrev[i]);
-					converged = step(us, fs, hs, un, tc, iterations) && converged;
-					std::copy(fs, fs + 4, fsPrev);
-					derivatives(tc, un, fs);
-					std::copy(un, un + 4, us);
+		// The 303 ladder is only heard in the LP mode with the 303 filter. With OTA / MOOG or a band-pass
+		// mode settled, nothing reads it, so it is left out (and restarted from rest when it is wanted again,
+		// its 10 ms crossfade hiding the start).
+		const bool ladderHeard = !((filterTypeActive != 0 && filterTypeTransitionRemaining == 0) ||
+		                           (filterModeActive != 0 && filterModeTransitionRemaining == 0));
+		double out24 = 0.0;
+		if (ladderHeard) {
+			if (ladderCold) {
+				ladderCold = false;
+				std::fill_n(u, 4, 0.0);
+				std::fill_n(fPrev, 4, 0.0);
+				std::fill_n(fPrev2, 4, 0.0);
+				hpC25.s = hpC14.s = hpC15.s = hpC23.s = 0.0;
+				for (AlternateLadderState *a : {&ladder12, &ladder48, &ladder48b}) {
+					std::fill_n(a->u, 8, 0.0);
+					std::fill_n(a->fPrev, 8, 0.0);
+					std::fill_n(a->fPrev2, 8, 0.0);
+					a->hpInput.s = 0.0;
+					a->hpC25.s = a->hpC14.s = a->hpC15.s = a->hpC23.s = 0.0;
 				}
 			}
+			// Trapezoidal step, Newton on u1..u4, starting from an Adams-Bashforth step (about one
+			// iteration fewer than starting from u; the tolerance is the same). Every sample measured
+			// over the controls' extremes converges within 5 iterations (tools/corners; the cap was 6).
+			// The safety net, should one not: the sample again from where it started in 2, then 4, 8
+			// and 16 steps, with its inputs (x_in, the ladder current, the feedback chain's high-passes)
+			// held across it, each step's Newton starting from an Euler, then an Adams-Bashforth, step.
+			double un[4], tc[5];
+			for (int i = 0; i < 4; ++i)
+				un[i] = u[i] + h * (1.5 * fPrev[i] - 0.5 * fPrev2[i]);
+			int iterations = 0;
+			bool converged = step(u, fPrev, h, un, tc, iterations);
+			if (!converged) {
+				++stats[kSolverLadder].retried;
+				for (int parts = 2; parts <= kLadderMaxParts && !converged; parts *= 2) {
+					const double hs = h / parts;
+					double us[4], fs[4], fsPrev[4];
+					std::copy(u, u + 4, us);
+					std::copy(fPrev, fPrev + 4, fs);
+					// Until a step fails; the last try goes on to the sample's end regardless.
+					converged = true;
+					for (int k = 0; k < parts && (converged || parts == kLadderMaxParts); ++k) {
+						for (int i = 0; i < 4; ++i)
+							un[i] = us[i] + hs * (k == 0 ? fs[i] : 1.5 * fs[i] - 0.5 * fsPrev[i]);
+						converged = step(us, fs, hs, un, tc, iterations) && converged;
+						std::copy(fs, fs + 4, fsPrev);
+						derivatives(tc, un, fs);
+						std::copy(un, un + 4, us);
+					}
+				}
+			}
+			tally(stats[kSolverLadder], converged, iterations);
+			// Commit the step: ladder state, derivatives, and the feedback-chain filters.
+			for (int i = 0; i < 4; ++i)
+				fPrev2[i] = fPrev[i];
+			derivatives(tc, un, fPrev);
+			for (int i = 0; i < 4; ++i)
+				u[i] = un[i];
+			const double w = hpC25.process(u[3]);
+			const double amp = ampGain * std::tanh(w * kInv2Vt);
+			out24 = hpC14.process(amp);
+			const double wiper24 = resWiper * out24;
+			const double q18 = hpC15.process(wiper24);
+			hpC23.process(loopFollower * q18);
+
+		} else {
+			ladderCold = true;
 		}
-		tally(stats[kSolverLadder], converged, iterations);
-		// Commit the step: ladder state, derivatives, and the feedback-chain filters.
-		for (int i = 0; i < 4; ++i)
-			fPrev2[i] = fPrev[i];
-		derivatives(tc, un, fPrev);
-		for (int i = 0; i < 4; ++i)
-			u[i] = un[i];
-		const double w = hpC25.process(u[3]);
-		const double amp = ampGain * std::tanh(w * kInv2Vt);
-		const double out24 = hpC14.process(amp);
-		const double wiper24 = resWiper * out24;
-		const double q18 = hpC15.process(wiper24);
-		hpC23.process(loopFollower * q18);
 
 		const int requestedSlope = std::clamp(filterSlope, 0, 2);
 		if (requestedSlope != filterSlopeActive) {
@@ -1653,10 +1690,10 @@ struct Voice::Impl {
 		const double caps12[2] = {0.018e-6, 0.033e-6};
 		const double caps48[4] = {0.018e-6, 0.033e-6, 0.033e-6, 0.033e-6};
 		double out12 = 0.0, out48 = 0.0;
-		const bool run12 = filterSlopeActive == 0 ||
-		                   (filterSlopeTransitionRemaining > 0 && filterSlopeFrom == 0);
-		const bool run48 = filterSlopeActive == 2 ||
-		                   (filterSlopeTransitionRemaining > 0 && filterSlopeFrom == 2);
+		const bool run12 = ladderHeard && (filterSlopeActive == 0 ||
+		                   (filterSlopeTransitionRemaining > 0 && filterSlopeFrom == 0));
+		const bool run48 = ladderHeard && (filterSlopeActive == 2 ||
+		                   (filterSlopeTransitionRemaining > 0 && filterSlopeFrom == 2));
 		if (run12) {
 			const double currentRatio = std::max(iF, 1e-9) / 7.677161e-6;
 			const double loadRatio = rLoad / 55120.131183;
@@ -1720,11 +1757,16 @@ struct Voice::Impl {
 				// envelope and accent give the same pitch of self-oscillation on every type.
 				const double fc = std::min(kXFc * ringHzForCurrent(iF), 0.3 * fs);
 				const double a = std::tan(kPi * fc / fs);
-				const double kFb = 4.04 * xResSmooth;
+				// Where the knob starts the loop oscillating: a real Minimoog's regeneration starts at
+				// EMPHASIS 7.75 of 10 (its service notes, Reid's measurements); the SH-101's IR3109 filter
+				// at RES 0.8-0.9. The 303's own ladder only gets there at the very top. These scale the
+				// loop gain of the OTA and Moog types, so their self-oscillation starts about there.
+				const double kFb0 = 4.04 * xResSmooth;
 				const int tap = filterSlopeActive == 0 ? 2 : 4;
 				const double kVtScale[2] = {2 * kVt * kOtaRange, 2 * kVt}; // the OTA's linear range is wider than a bare pair's
 				auto runType = [&](int t) -> double {
 					const double sc = kVtScale[t - 1];
+					const double kFb = kFb0 * (t == 1 ? kOtaResScale : kMoogResScale);
 					XLadderState *st = xl[t - 1];
 					double y;
 					if (filterSlopeActive == 2) {
@@ -1780,7 +1822,7 @@ struct Voice::Impl {
 			(filterModeTransitionRemaining > 0 && filterModeFrom == 2);
 		double semCutoff = 0.0, semQ = 1.0, resShaped = 0.0;
 		if (runBandpass || runSemBandpassMode) {
-			semCutoff = ringHzForCurrent(iF);
+			semCutoff = bandSweepHz(ringHzForCurrent(iF));
 			const double semResonanceTarget =
 				std::clamp(resWiper * devilfishFeedback, 0.0, 1.0);
 			if (!semResonanceInitialized) {

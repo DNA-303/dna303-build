@@ -87,7 +87,7 @@ private:
 		tb303::Machine::Led led;
 	};
 	// TrimRow and TrimSlider: index 0-5 a trimmer's control, kPart the part's (PARTS, under them).
-    enum class HitKind { None, Random, RandomWild, RandomSafe, ControlText, Knob, Switch, Key, Waveform, VelocityDestination, FilterMode, FilterSlope, SubOctave, SubSync, Quality, Drone, FilterType, Voices, AttackDest, SweepSpeed, AccentSweepMode, ResonanceRange, LfoDestination, Lfo2Destination, Lfo2Wave, Lfo2Mode, LfoWave, LfoMode, Trimmer, TrimRow, TrimSlider, BarSync, BarService, BarMods, BarHelp };
+    enum class HitKind { None, PatchRandom, BarPatch, BarMidi, VoiceCount, TimeDiv, Random, RandomWild, RandomSafe, ControlText, Knob, Switch, Key, Waveform, VelocityDestination, FilterMode, FilterSlope, SubOctave, SubSync, Quality, Drone, FilterType, Voices, AttackDest, SweepSpeed, AccentSweepMode, ResonanceRange, LfoDestination, Lfo2Destination, Lfo2Wave, Lfo2Mode, LfoWave, LfoMode, Trimmer, TrimRow, TrimSlider, BarSync, BarService, BarMods, BarHelp };
 	// The bar's items, left to right.
 	enum class BarItem { Sync, Service, Mods, Help };
 	juce::Rectangle<float> barRect(BarItem) const;
@@ -127,10 +127,18 @@ private:
     void drawDroneSwitch(juce::Graphics &, bool on);
     void drawFilterTypeSwitch(juce::Graphics &, int position);
     void drawVoicesSwitch(juce::Graphics &, bool poly);
+    void drawVoiceCountSwitch(juce::Graphics &, int count, bool poly);
+    void drawTimeDivSwitch(juce::Graphics &, int position);
+    void drawPatternGlow(juce::Graphics &);
     void drawAttackDestSwitch(juce::Graphics &, int position);
     void drawQualityTip(juce::Graphics &);
 	void drawBar(juce::Graphics &);
 	void drawBarScope(juce::Graphics &, int x);
+	int scopeBarX() const;
+	juce::Rectangle<int> midiPillRect() const;  // EXPORT MIDI, left of RANDOM PATCH
+	std::unique_ptr<juce::FileChooser> m_midiChooser;
+	void exportMidi();
+	juce::Rectangle<int> patchPillRect() const; // the RANDOM PATCH pill, left of the scope
 	static constexpr int kScopeW = 76, kScopeH = 26;
 	void drawHelp(juce::Graphics &);
 	void drawTooltip(juce::Graphics &);
@@ -190,6 +198,9 @@ private:
 	juce::Image m_static;
 	juce::Image m_dnaLogo, m_badge, m_dna303; // the baked-in logo and badge, ready to draw
 	float m_staticScale = 0;
+	juce::Image m_swLayer; // the slide switches, drawn once and reused until one moves
+	juce::String m_swKey;
+	float m_swScale = 0;
 	uint32_t m_resizedAt = 0;
 	// Whether a cached image drawn at scale `drawnAt` is to be redrawn for `phys` now.
 	bool redrawCache(const juce::Image &image, float drawnAt, float phys) const;
@@ -206,6 +217,9 @@ private:
 	bool m_showHelp = false;
 	// The "controlled by" line under the tagline: click it, type, Enter.
 	bool m_ctlEditing = false;
+	float m_patGlow[4] = {0, 0, 0, 0}; // RANDOM / WILD / SAFE glow, up while pressed, fading after
+	juce::Image m_ctlGlowImg;
+	juce::String m_ctlGlowKey;
 	juce::String m_ctlBuffer;
 	void drawControlText(juce::Graphics &);
 	void commitControlText();
@@ -213,8 +227,9 @@ private:
 	juce::String m_randomMsg; // what RANDOM did, shown in the bottom bar for a few seconds
 	juce::uint32 m_randomUntil = 0;
 	static constexpr float kRandomX = 8.6f, kRandomY = 61.8f; // the RANDOM button, in mm
+	static constexpr float kPatchX = 5.0f, kPatchY = 15.3f;  // PATCH RANDOM (green), left of the dna logo
 	static constexpr float kWildX = 16.2f, kSafeX = 23.8f;   // WILD and SAFE sit to its right
-	void drawPatternButton(juce::Graphics &, float cx, bool hover, bool pressed, juce::uint32 colour, const juce::String &label, float labelX);
+	void drawPatternButton(juce::Graphics &, float cx, bool hover, bool pressed, juce::uint32 colour, const juce::String &label, float labelX, float cyIn = -1.0f);
 	void drawRandomButton(juce::Graphics &);
 
 	// Service

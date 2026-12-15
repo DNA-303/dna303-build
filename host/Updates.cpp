@@ -12,14 +12,20 @@ constexpr juce::int64 kDayMs = 24 * 60 * 60 * 1000;
 constexpr juce::int64 kRemindMs = 7 * kDayMs; // Remind me later
 constexpr size_t kMaxBytes = 65536;           // the file is about 100 bytes per plugin, plus its notes
 
+// DNA-303 looks for its own news, not the Lemus website's: one small file in the author's Dropbox,
+// with the same layout as latest.json, under the plugin name "dna-303". Put the file's direct
+// link (the share link of latest.json with ?dl=1 at the end) between the quotes: until then
+// nothing goes online at all.
+const juce::String kDnaUpdateUrl = "https://www.dropbox.com/scl/fi/gzis3l6byvpp8hjblytxw/latest-1.json?rlkey=8u8v8pq2ox8j8ej06ic6el661&dl=1";
+const juce::String kDnaPlugin = "dna-303";
+const juce::String kDnaFolder = "https://www.dropbox.com/scl/fo/qp0dc1lxyo3xgitd418wh/AKu6B9lqZ1PpGaItNjfChBM?rlkey=1agsn0mr0yxmqnekvd763l1gp&st=ppp4mb2b&dl=0";
 const juce::String kSkipped = juce::String("updateSkipped.") + JucePlugin_Name;
 const juce::String kShown = juce::String("updatePoppedUp.") + JucePlugin_Name;
 } // namespace
 
 bool enabled()
 {
-	// DNA-303 does not check for updates or show update notices: updates come straight from DNA.
-	return false;
+	return settings()->getBoolValue("updateCheck", true); // the About box can switch it off
 }
 
 void setEnabled(bool on)
@@ -67,11 +73,11 @@ Release newer()
 {
 	if (!enabled())
 		return {};
-	auto r = releaseOf(settings()->getValue("latestJson"), JucePlugin_Name, JucePlugin_VersionString);
+	auto r = releaseOf(settings()->getValue("dnaLatestJson"), kDnaPlugin, JucePlugin_VersionString);
 	if (!isNewer(r.version, JucePlugin_VersionString))
 		return {};
 	if (!r.url.startsWithIgnoreCase("https://"))
-		r.url = LEMUS_SITE;
+		r.url = kDnaFolder;
 	return r;
 }
 
@@ -135,7 +141,9 @@ void Checker::checkIfDue()
 
 void Checker::run()
 {
-	juce::WebInputStream stream(juce::URL(juce::String(LEMUS_SITE) + "/latest.json"), false);
+	if (kDnaUpdateUrl.isEmpty())
+		return; // no link set: nothing goes online
+	juce::WebInputStream stream(juce::URL(kDnaUpdateUrl), false);
 	stream.withConnectionTimeout(5000).withExtraHeaders("User-Agent: Lemus\r\n");
 	{
 		const juce::ScopedLock l(m_lock);
@@ -157,7 +165,7 @@ void Checker::run()
 	if (!juce::JSON::parse(text).isObject())
 		return;
 	auto s = settings();
-	s->setValue("latestJson", text);
+	s->setValue("dnaLatestJson", text);
 	s->removeValue("latestVersion"); // the single-version file of the test builds
 	s->removeValue("latestUrl");
 	s->saveIfNeeded();

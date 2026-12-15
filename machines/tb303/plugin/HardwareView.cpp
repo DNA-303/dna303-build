@@ -938,6 +938,12 @@ void HardwareView::timerCallback()
 	m_snap = m_proc.snapshot();
 	if (m_service)
 		updateScope();
+	for (int i = 0; i < 3; ++i) {
+		const HitKind k = i == 0 ? HitKind::Random : i == 1 ? HitKind::RandomWild : HitKind::RandomSafe;
+		m_patGlow[i] = (m_drag.kind == k || m_proc.takeGenFlash(i)) ? 1.0f : m_patGlow[i] * 0.8f;
+		if (m_patGlow[i] < 0.02f)
+			m_patGlow[i] = 0.0f;
+	}
 	repaint();
 }
 
@@ -1349,15 +1355,26 @@ void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hove
 	const float angle = juce::degreesToRadians(-150.0f + 300.0f * v);
 	const bool lfoKnob = std::strcmp(k.param, "lforate") == 0 || std::strcmp(k.param, "lfodepth") == 0;
 
+	// The six tone knobs: the white rim (keyline and printed scale) turns through the rainbow with the
+	// knob's value once it is moved off its default, and is plain white until then.
+	juce::Colour rim = col(skin::kText);
+	const bool mainSix = large && (std::strcmp(k.param, "tuning") == 0 || std::strcmp(k.param, "cutoff") == 0 || std::strcmp(k.param, "resonance") == 0 ||
+	                               std::strcmp(k.param, "envmod") == 0 || std::strcmp(k.param, "decay") == 0 || std::strcmp(k.param, "accent") == 0);
+	if (mainSix) {
+		if (auto *prm = m_proc.params().getParameter(k.param)) {
+			const float t = juce::jmin(1.0f, std::abs(v - prm->getDefaultValue()) / 0.05f); // eases in, no jump
+			rim = rim.interpolatedWith(juce::Colour::fromHSV(0.83f * v, 0.9f, 1.0f, 1.0f), t);
+		}
+	}
 	// Printed scale: white ticks around the six tone knobs, and a fine ring around TEMPO.
-	g.setColour(col(skin::kText));
+	g.setColour(rim);
 	if (large && std::strcmp(k.param, "volume") != 0 && std::strcmp(k.param, "tempo") != 0) {
 		for (int i = 0; i <= 20; ++i) {
 			const float a = juce::degreesToRadians(-150.0f + 15.0f * i);
 			const bool longTick = i % 2 == 0;
-			const float r0 = 12.7f, r1 = longTick ? 13.3f : 13.05f;
+			const float r0 = mainSix ? 12.8f : 12.7f, r1 = mainSix ? (longTick ? 14.83f : 13.72f) : (longTick ? 13.3f : 13.05f);
 			juce::Line<float> l(c.x + r0 * std::sin(a), c.y - r0 * std::cos(a), c.x + r1 * std::sin(a), c.y - r1 * std::cos(a));
-			g.drawLine(l, 0.4f);
+			g.drawLine(l, mainSix ? 0.7f : 0.4f);
 		}
 	} else if (!large && !accentDecayKnob) {
 		for (int i = 0; i <= 10; ++i) {
@@ -1376,8 +1393,8 @@ void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hove
 	} else {
 		g.setColour(col(skin::kKnobFace));
 		g.fillEllipse(c.x - rDisc, c.y - rDisc, 2 * rDisc, 2 * rDisc);
-		g.setColour(col(skin::kText));
-		g.drawEllipse(c.x - rDisc, c.y - rDisc, 2 * rDisc, 2 * rDisc, 0.4f);
+		g.setColour(rim);
+		g.drawEllipse(c.x - rDisc, c.y - rDisc, 2 * rDisc, 2 * rDisc, mainSix ? 0.55f : 0.4f);
 		drawKnobGloss(g, c.x, c.y, rDisc, angle, v, juce::jmax(0.3f, rDisc * 0.06f));
 	}
 	// Position shown by one small orange dot, set in from the rim.
@@ -1464,10 +1481,10 @@ void HardwareView::drawRandomButton(juce::Graphics &g)
 	g.strokePath(hl, juce::PathStrokeType(0.26f));
 }
 
-void HardwareView::drawPatternButton(juce::Graphics &g, float cx, bool hover, bool pressed, juce::uint32 colour, const juce::String &label, float labelX)
+void HardwareView::drawPatternButton(juce::Graphics &g, float cx, bool hover, bool pressed, juce::uint32 colour, const juce::String &label, float labelX, float cyIn)
 {
 	// A little brother of the RANDOM button: same outline and highlight, its own colour, its label below.
-	const float r = 2.0f, cy = kRandomY + (pressed ? 0.15f : 0.0f);
+	const float r = 2.0f, cy = (cyIn >= 0.0f ? cyIn : kRandomY) + (pressed ? 0.15f : 0.0f);
 	g.setColour(juce::Colour(0xff6a6a6a));
 	g.fillEllipse(cx - r - 0.3f, cy - r - 0.3f, 2 * (r + 0.3f), 2 * (r + 0.3f));
 	const juce::Colour c(colour);
@@ -1478,7 +1495,7 @@ void HardwareView::drawPatternButton(juce::Graphics &g, float cx, bool hover, bo
 	g.setColour(juce::Colours::white.withAlpha(pressed ? 0.3f : 0.7f));
 	g.strokePath(hl, juce::PathStrokeType(0.24f));
 	if (label.isNotEmpty())
-		drawLegendPath(g, label, {labelX - 4.2f, 65.9f, 8.4f, 1.1f}, legendFont(PFont::HelvMedium, 1.485f), col(skin::kText), false);
+		drawLegendPath(g, label, {labelX - 4.2f, (cyIn >= 0.0f ? cyIn + 3.4f : 65.9f), 8.4f, 1.1f}, legendFont(PFont::HelvMedium, 1.485f), col(skin::kText), false);
 }
 
 void HardwareView::drawLed(juce::Graphics &g, const Led &l, float level)
@@ -1796,6 +1813,37 @@ void HardwareView::drawVoicesSwitch(juce::Graphics &g, bool poly)
 	g.restoreState();
 }
 
+// VOICE COUNT: how many of POLY's four voices are dealt notes (2, 3 or 4). Above the MONO/POLY switch.
+void HardwareView::drawVoiceCountSwitch(juce::Graphics &g, int count, bool poly)
+{
+	const juce::Colour red(0xffff3b2a);
+	g.saveState();
+	g.addTransform(juce::AffineTransform::translation(-17.75f, -32.85f).scaled(0.84f).translated(67.5f, 3.9f));
+	const juce::Rectangle<float> slot(11.0f, 34.0f, 13.5f, 3.0f);
+	drawSlideSlot(g, slot);
+	drawSlideHandle(g, slot, count, 3);
+	drawSlideDetents(g, slot, {"2", "3", "4"}, 1.45f, col(skin::kText), count, poly ? red : col(skin::kOrange));
+	drawSlideName(g, slot, "COUNT", col(skin::kOrange));
+	g.restoreState();
+}
+
+// TIME DIV: the pattern generator's speed against the tempo (knob or host): 1/2, 2/3, 1, 3/2, 2. Under
+// the tempo knob's SLOW mark.
+void HardwareView::drawTimeDivSwitch(juce::Graphics &g, int position)
+{
+	const juce::Rectangle<float> slot(29.4f, 65.0f, 18.0f, 2.2f);
+	drawSlideSlot(g, slot);
+	drawSlideHandle(g, slot, position, 5);
+	static const char *const kLabels[5] = {"1/2", "2/3", "1", "3/2", "2"};
+	for (int i = 0; i < 5; ++i) {
+		const float cx = slideDetentCentre(slot, i, 5);
+		drawLegendPath(g, kLabels[i], {cx - 1.8f, slot.getBottom() + 0.75f, 3.6f, 1.5f},
+		               legendFont(PFont::HelvMedium, 1.3f), i == position ? col(skin::kOrange) : col(skin::kText), false);
+	}
+	drawLegendPath(g, "DIV", {slot.getRight() + 1.0f, slot.getY() + 0.1f, 6.0f, 2.0f},
+	               legendFont(PFont::HelvMedium, 1.45f), col(skin::kText), true);
+}
+
 // ATK DEST: where VCA ATK works - the VCA, the filter's envelope depth, or both. Under LFO2 MODE.
 void HardwareView::drawAttackDestSwitch(juce::Graphics &g, int position)
 {
@@ -1871,6 +1919,17 @@ void HardwareView::drawBar(juce::Graphics &g)
 		g.fillEllipse(r.getRight() - 9, r.getY() + 4, 6, 6);
 	}
 	pill(BarItem::Help, "?", m_showHelp, m_hover.kind == HitKind::BarHelp);
+	if (!m_service) { // RANDOM PATCH: green ink and outline in the same pill
+		const auto r = patchPillRect();
+		const juce::Colour green(0xff3ddc6a);
+		const bool hov = m_hover.kind == HitKind::BarPatch, down = m_drag.kind == HitKind::BarPatch;
+		px::drawBox(g, r, 2, down || hov ? green : px::black, green);
+		px::drawFit(g, "RANDOM PATCH", r, 2, true, down || hov ? px::black : green, true);
+		const auto mr = midiPillRect();
+		const bool mh = m_hover.kind == HitKind::BarMidi, md = m_drag.kind == HitKind::BarMidi;
+		px::drawBox(g, mr, 2, md || mh ? px::white : px::black, px::white);
+		px::drawFit(g, "EXPORT MIDI", mr, 2, true, md || mh ? px::black : px::white, true);
+	}
 
 	// Status: clock source, tempo, what the voice is doing.
 	juce::String status;
@@ -1914,17 +1973,64 @@ void HardwareView::drawBar(juce::Graphics &g)
 			lit.add("SLIDE");
 		const int tw = px::textWidth(tempo, 2, false);
 		px::drawText(g, tempo, st.getX(), st.getCentreY() - 7, 2, false, px::white);
-		const int scopeX = st.getX() + tw + 14;
-		const bool room = scopeX + kScopeW + 14 < juce::roundToInt(m_bar.help().getX());
-		if (room)
-			drawBarScope(g, scopeX);
-		const int restX = room ? scopeX + kScopeW + 14 : st.getX() + tw + 14;
+		const int scopeX = scopeBarX(), roomEnd = (m_service ? scopeX : midiPillRect().getX()) - 12;
+		const int restX = st.getX() + tw + 14;
 		const juce::String rest = lit.joinIntoString("  ");
 		if (rest.isNotEmpty())
-			px::drawFit(g, rest, {restX, st.getY(), juce::jmax(0, juce::roundToInt(m_bar.help().getX()) - 12 - restX), st.getHeight()}, 2, false, px::white);
+			px::drawFit(g, rest, {restX, st.getY(), juce::jmax(0, roomEnd - restX), st.getHeight()}, 2, false, px::white);
+		drawBarScope(g, scopeX);
 		return;
 	}
-	px::drawFit(g, status, m_bar.status().toNearestInt(), 2, false, held.isEmpty() || m_service ? px::white : lp::col::accent);
+	{ // any other message gets the bar up to the scope, which stays put at the right
+		auto area = m_bar.status().toNearestInt();
+		const int scopeX = scopeBarX();
+		area.setWidth(juce::jmax(0, (m_service ? scopeX : midiPillRect().getX()) - 12 - area.getX()));
+		px::drawFit(g, status, area, 2, false, held.isEmpty() || m_service ? px::white : lp::col::accent);
+		drawBarScope(g, scopeX);
+	}
+}
+
+// The green RANDOM PATCH pill: same box as the other pills, just left of the scope.
+juce::Rectangle<int> HardwareView::patchPillRect() const
+{
+	namespace px = lemus::pixel;
+	const auto help = m_bar.help().toNearestInt();
+	const int w = px::textWidth("RANDOM PATCH", 2, true) + 24;
+	return {scopeBarX() - 12 - w, help.getY(), w, help.getHeight()};
+}
+
+juce::Rectangle<int> HardwareView::midiPillRect() const
+{
+	namespace px = lemus::pixel;
+	const auto patch = patchPillRect();
+	const int w = px::textWidth("EXPORT MIDI", 2, true) + 24;
+	return {patch.getX() - 10 - w, patch.getY(), w, patch.getHeight()};
+}
+
+// Saves the selected pattern as a .mid file the user picks the place for (not on the audio thread).
+void HardwareView::exportMidi()
+{
+	const auto start = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("DNA-303 pattern.mid");
+	m_midiChooser = std::make_unique<juce::FileChooser>("Save the pattern as a MIDI file", start, "*.mid");
+	m_midiChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+	                           [safe = juce::Component::SafePointer<HardwareView>(this)](const juce::FileChooser &fc) {
+		                           auto file = fc.getResult();
+		                           if (safe == nullptr || file == juce::File())
+			                           return;
+		                           if (!file.hasFileExtension("mid"))
+			                           file = file.withFileExtension("mid");
+		                           juce::String info;
+		                           const auto err = safe->m_proc.exportPatternMidi(file, info);
+		                           safe->m_randomMsg = err.isNotEmpty() ? err : "SAVED " + file.getFileName().toUpperCase() + "  " + info;
+		                           safe->m_randomUntil = juce::Time::getMillisecondCounter() + 5000;
+		                           safe->repaint();
+	                           });
+}
+
+// The scope's left edge: against the "?" at the bar's right-hand corner.
+int HardwareView::scopeBarX() const
+{
+	return juce::roundToInt(m_bar.help().getX()) - 14 - kScopeW;
 }
 
 // A tiny tracker-style scope on the bar, after the tempo: what the plugin is playing, a thin white trace in a
@@ -2048,6 +2154,12 @@ void HardwareView::drawTooltip(juce::Graphics &g)
 	} else if (h.kind == HitKind::AttackDest) {
 		text = "ATK DEST: where VCA ATK works. VCA = the amplifier. VCF = the filter envelope's depth swells in. BOTH = a full pad swell";
 		at = {268.0f * kPxPerMm, 48.0f * kPxPerMm};
+	} else if (h.kind == HitKind::VoiceCount) {
+		text = "COUNT: how many voices POLY uses, 2, 3 or 4. Fewer voices use less CPU (a new note takes over the oldest one)";
+		at = {60.0f * kPxPerMm, 9.0f * kPxPerMm};
+	} else if (h.kind == HitKind::TimeDiv) {
+		text = "DIV: the pattern runs at this multiple of the tempo, knob or host. 1/2 = half time, 2 = double time, 2/3 and 3/2 = triplet and dotted feels";
+		at = {30.0f * kPxPerMm, 60.0f * kPxPerMm};
 	} else if (h.kind == HitKind::Voices) {
 		text = "VOICES: MONO = one 303 voice. POLY = four voices from MIDI (the sequencer still plays the first voice)";
 		at = {60.0f * kPxPerMm, 16.0f * kPxPerMm};
@@ -2057,6 +2169,9 @@ void HardwareView::drawTooltip(juce::Graphics &g)
 	} else if (h.kind == HitKind::Drone) {
 		text = "DRONE: holds the last note you played (C2 at first) sounding until you switch it off";
 		at = {18.0f * kPxPerMm, 39.5f * kPxPerMm};
+	} else if (h.kind == HitKind::PatchRandom) {
+		text = "PATCH: a completely new random sound - knobs and switches all change (not volume, tuning, tempo or the pattern). Press again for another";
+		at = {(kPatchX + 6.0f) * kPxPerMm, (kPatchY + 4.0f) * kPxPerMm};
 	} else if (h.kind == HitKind::Random) {
 		text = "RANDOM: a new random pattern in the selected pattern. Shift-click to undo";
 		at = {kRandomX * kPxPerMm, (kRandomY + 5.0f) * kPxPerMm};
@@ -2151,28 +2266,44 @@ void HardwareView::paint(juce::Graphics &g)
 	g.drawImageTransformed(m_static, juce::AffineTransform::scale(1.0f / m_staticScale));
 
 	{
+		// The slide switches: their text and plates are heavy to draw, and change only when a switch is
+		// moved, so they live in a cached layer (rebuilt after a switch or the skin changes, and not during a
+		// resize, when the last one is simply scaled).
+		const juce::String swKey = juce::String(int(juce::roundToInt(paramValue("waveform") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("velocitydest") * 3.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("filtermode") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("filterslope") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("sweepspeed") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("accentsweepmode") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfodest") * 3.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2dest") * 3.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2wave") * 5.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2mode")))) + "," + juce::String(int(juce::roundToInt(paramValue("lfowave") * 5.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfomode")))) + "," + juce::String(int(juce::roundToInt(paramValue("resonancerange")))) + "," + juce::String(int(juce::roundToInt(paramValue("suboctave") * 4.0f))) + "," + juce::String(int(paramValue("subsync") > 0.5f)) + "," + juce::String(int(paramValue("drone") > 0.5f)) + "," + juce::String(int(juce::roundToInt(paramValue("filtertype") * 2.0f))) + "," + juce::String(int(paramValue("poly") > 0.5f)) + "," + juce::String(juce::roundToInt(paramValue("voices") * 2.0f)) + "," + juce::String(int(juce::roundToInt(paramValue("timediv") * 4.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("vcaattackdest") * 2.0f))) + "," + juce::String(int(TB303Processor::quality())) + "," + juce::String(m_staticScale);
+		if (!m_swLayer.isValid() || swKey != m_swKey || redrawCache(m_swLayer, m_swScale, phys)) {
+			m_swKey = swKey;
+			m_swScale = phys;
+			m_swLayer = juce::Image(juce::Image::ARGB, juce::roundToInt(kWidth * phys), juce::roundToInt(kPanelHeight * phys), true);
+			juce::Graphics sg(m_swLayer);
+			sg.addTransform(juce::AffineTransform::scale(phys * kPxPerMm));
+			drawWaveformSwitch(sg, juce::roundToInt(paramValue("waveform") * 2.0f));
+	        drawVelocityDestinationSwitch(sg, juce::roundToInt(paramValue("velocitydest") * 3.0f));
+	        drawFilterModeSwitch(sg, juce::roundToInt(paramValue("filtermode") * 2.0f));
+	        drawFilterSlopeSwitch(sg, juce::roundToInt(paramValue("filterslope") * 2.0f));
+	        drawSweepSpeedSwitch(sg, juce::roundToInt(paramValue("sweepspeed") * 2.0f));
+	        drawAccentSweepModeSwitch(sg, juce::roundToInt(paramValue("accentsweepmode") * 2.0f));
+	        drawLfoDestinationSwitch(sg, juce::roundToInt(paramValue("lfodest") * 3.0f));
+	        drawLfo2DestinationSwitch(sg, juce::roundToInt(paramValue("lfo2dest") * 3.0f));
+	        drawLfo2WaveSwitch(sg, juce::roundToInt(paramValue("lfo2wave") * 5.0f));
+	        drawLfo2ModeSwitch(sg, juce::roundToInt(paramValue("lfo2mode")));
+	        drawLfoWaveSwitch(sg, juce::roundToInt(paramValue("lfowave") * 5.0f));
+			drawLfoModeSwitch(sg, juce::roundToInt(paramValue("lfomode")));
+	        drawResonanceRangeSwitch(sg, juce::roundToInt(paramValue("resonancerange")));
+	        drawSubOctaveSwitch(sg, juce::roundToInt(paramValue("suboctave") * 4.0f));
+	        drawSubSyncSwitch(sg, paramValue("subsync") > 0.5f);
+	        drawDroneSwitch(sg, paramValue("drone") > 0.5f);
+	        drawFilterTypeSwitch(sg, juce::roundToInt(paramValue("filtertype") * 2.0f));
+	        drawVoicesSwitch(sg, paramValue("poly") > 0.5f);
+	        drawVoiceCountSwitch(sg, juce::roundToInt(paramValue("voices") * 2.0f), paramValue("poly") > 0.5f);
+	        drawTimeDivSwitch(sg, juce::roundToInt(paramValue("timediv") * 4.0f));
+	        drawAttackDestSwitch(sg, juce::roundToInt(paramValue("vcaattackdest") * 2.0f));
+	        drawQualitySwitch(sg, TB303Processor::quality());
+		}
+		g.drawImageTransformed(m_swLayer, juce::AffineTransform::scale(1.0f / m_swScale));
+	}
+	{
 		juce::Graphics::ScopedSaveState s(g);
 		g.addTransform(juce::AffineTransform::scale(kPxPerMm));
-		drawWaveformSwitch(g, juce::roundToInt(paramValue("waveform") * 2.0f));
-        drawVelocityDestinationSwitch(g, juce::roundToInt(paramValue("velocitydest") * 3.0f));
-        drawFilterModeSwitch(g, juce::roundToInt(paramValue("filtermode") * 2.0f));
-        drawFilterSlopeSwitch(g, juce::roundToInt(paramValue("filterslope") * 2.0f));
-        drawSweepSpeedSwitch(g, juce::roundToInt(paramValue("sweepspeed") * 2.0f));
-        drawAccentSweepModeSwitch(g, juce::roundToInt(paramValue("accentsweepmode") * 2.0f));
-        drawLfoDestinationSwitch(g, juce::roundToInt(paramValue("lfodest") * 3.0f));
-        drawLfo2DestinationSwitch(g, juce::roundToInt(paramValue("lfo2dest") * 3.0f));
-        drawLfo2WaveSwitch(g, juce::roundToInt(paramValue("lfo2wave") * 5.0f));
-        drawLfo2ModeSwitch(g, juce::roundToInt(paramValue("lfo2mode")));
-        drawLfoWaveSwitch(g, juce::roundToInt(paramValue("lfowave") * 5.0f));
-		drawLfoModeSwitch(g, juce::roundToInt(paramValue("lfomode")));
-        drawResonanceRangeSwitch(g, juce::roundToInt(paramValue("resonancerange")));
-        drawSubOctaveSwitch(g, juce::roundToInt(paramValue("suboctave") * 4.0f));
-        drawSubSyncSwitch(g, paramValue("subsync") > 0.5f);
-        drawDroneSwitch(g, paramValue("drone") > 0.5f);
-        drawFilterTypeSwitch(g, juce::roundToInt(paramValue("filtertype") * 2.0f));
-        drawVoicesSwitch(g, paramValue("poly") > 0.5f);
-        drawAttackDestSwitch(g, juce::roundToInt(paramValue("vcaattackdest") * 2.0f));
-        drawQualitySwitch(g, TB303Processor::quality());
 		for (size_t i = 0; i < m_knobs.size(); ++i)
 			drawKnob(g, m_knobs[i], paramValue(m_knobs[i].param),
 			         (m_hover.kind == HitKind::Knob && m_hover.index == int(i)) || (m_drag.kind == HitKind::Knob && m_drag.index == int(i)));
@@ -2189,11 +2320,37 @@ void HardwareView::paint(juce::Graphics &g)
 	}
 
 
+	drawPatternGlow(g);
 	drawControlText(g);
 	drawBar(g);
 	drawTooltip(g);
 	if (m_showHelp)
 		drawHelp(g);
+}
+
+// A soft coloured halo round RANDOM / WILD / SAFE while one is held, easing out when it is let go.
+void HardwareView::drawPatternGlow(juce::Graphics &g)
+{
+	if (m_service)
+		return;
+	juce::Graphics::ScopedSaveState s(g);
+	g.addTransform(juce::AffineTransform::scale(kPxPerMm));
+	const float xs[3] = {kRandomX, kWildX, kSafeX};
+	const float ys[3] = {kRandomY, kRandomY, kRandomY};
+	const juce::uint32 cols[3] = {0xffff3a30u, 0xffffa020u, 0xff40e070u};
+	for (int i = 0; i < 3; ++i) {
+		const float a = m_patGlow[i];
+		if (a <= 0.0f)
+			continue;
+		const juce::Colour c(cols[i]);
+		const float cy = ys[i], r = 6.2f;
+		juce::ColourGradient halo(c.withAlpha(0.60f * a), xs[i], cy, c.withAlpha(0.0f), xs[i] + r, cy, true);
+		halo.addColour(0.35, c.withAlpha(0.28f * a));
+		g.setGradientFill(halo);
+		g.fillEllipse(xs[i] - r, cy - r, 2 * r, 2 * r);
+		g.setColour(c.brighter(0.4f).withAlpha(0.55f * a)); // the lens itself lit
+		g.fillEllipse(xs[i] - 1.7f, cy + 0.15f - 1.7f, 3.4f, 3.4f);
+	}
 }
 
 void HardwareView::commitControlText()
@@ -2231,6 +2388,39 @@ void HardwareView::drawControlText(juce::Graphics &g)
 	const int y = area.getY() + (area.getHeight() - 14) / 2;
 	const float cy = float(y) + 7.0f;
 	const int ruleCentre = juce::roundToInt(kCtlRuleCentreX * kPxPerMm); // the white rule above
+	// A soft glow behind the letters, like a lit clock display: the text drawn into a small cached image and
+	// blurred, repainted only when the line (or the blinking dash) changes.
+	{
+		const float sc = juce::jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
+		constexpr int pad = 10;
+		const juce::String key = shown + "|" + juce::String::toHexString(int(ink.getARGB())) + "|" + juce::String(sc) + "|" + juce::String(waiting ? 1 : 0);
+		if (key != m_ctlGlowKey || !m_ctlGlowImg.isValid()) {
+			m_ctlGlowKey = key;
+			juce::Image src(juce::Image::ARGB, juce::roundToInt((area.getWidth() + 2 * pad) * sc), juce::roundToInt((area.getHeight() + 2 * pad) * sc), true);
+			{
+				juce::Graphics gi(src);
+				gi.addTransform(juce::AffineTransform::scale(sc).translated(0, 0).followedBy(juce::AffineTransform()));
+				gi.addTransform(juce::AffineTransform::translation(float(pad - area.getX()), float(pad - area.getY())));
+				if (waiting) {
+					const int promptW = px::textWidth(juce::String("WHO'S CONTROLLING THIS?_"), 2, false);
+					const int left = ruleCentre - promptW / 2;
+					gi.addTransform(juce::AffineTransform::scale(kScale, kScale, float(ruleCentre), cy));
+					px::drawText(gi, shown, left, y, 2, false, ink);
+				} else {
+					const int right = juce::roundToInt(kCtlEndX * kPxPerMm);
+					gi.addTransform(juce::AffineTransform::scale(kScale, kScale, float(right), cy));
+					px::drawText(gi, shown, right - w, y, 2, false, ink);
+				}
+			}
+			juce::Image out(juce::Image::ARGB, src.getWidth(), src.getHeight(), true);
+			juce::GlowEffect glow;
+			glow.setGlowProperties(4.0f * sc, ink.withAlpha(0.95f));
+			juce::Graphics go(out);
+			glow.applyEffect(src, go, 1.0f, 1.0f);
+			m_ctlGlowImg = out;
+		}
+		g.drawImageTransformed(m_ctlGlowImg, juce::AffineTransform::scale(1.0f / sc).translated(float(area.getX() - pad), float(area.getY() - pad)));
+	}
 	juce::Graphics::ScopedSaveState state(g);
 	if (waiting) { // the prompt is centred under the rule; typing starts where it starts, so the dash stays put
 		const int promptW = px::textWidth(juce::String("WHO'S CONTROLLING THIS?_"), 2, false);
@@ -2256,6 +2446,10 @@ HardwareView::Hit HardwareView::hitTest(juce::Point<float> p) const
 			return {HitKind::BarSync, int(BarItem::Sync)};
 		if (i == m_barMods)
 			return {HitKind::BarMods, int(BarItem::Mods)};
+		if (!m_service && patchPillRect().toFloat().contains(p))
+			return {HitKind::BarPatch, 0};
+		if (!m_service && midiPillRect().toFloat().contains(p))
+			return {HitKind::BarMidi, 0};
 		return {};
 	}
 	if (m_service)
@@ -2263,6 +2457,10 @@ HardwareView::Hit HardwareView::hitTest(juce::Point<float> p) const
 	const auto mm = toMm(p);
 	if (juce::Rectangle<float>(kCtlX0, kCtlY0, kCtlX1 - kCtlX0, kCtlY1 - kCtlY0).contains(mm))
 		return {HitKind::ControlText, 0};
+	if (juce::Rectangle<float>(61.0f, 0.0f, 13.0f, 7.4f).contains(mm))
+		return {HitKind::VoiceCount, 0};
+	if (juce::Rectangle<float>(28.5f, 64.8f, 28.0f, 5.2f).contains(mm))
+		return {HitKind::TimeDiv, 0};
 	if (mm.getDistanceFrom({kRandomX, kRandomY}) < 3.0f)
 		return {HitKind::Random, 0};
 	if (mm.getDistanceFrom({kWildX, kRandomY}) < 2.6f)
@@ -2405,9 +2603,19 @@ void HardwareView::mouseDown(const juce::MouseEvent &e)
         case HitKind::Drone:
         case HitKind::FilterType:
         case HitKind::Voices:
+        case HitKind::VoiceCount:
+        case HitKind::TimeDiv:
         case HitKind::AttackDest:
             break;
 
+	case HitKind::BarMidi:
+		exportMidi();
+		break;
+	case HitKind::BarPatch:
+	case HitKind::PatchRandom:
+		m_randomMsg = m_proc.randomizePatch();
+		m_randomUntil = juce::Time::getMillisecondCounter() + 4000;
+		break;
 	case HitKind::RandomWild:
 	case HitKind::RandomSafe:
 	case HitKind::Random:
@@ -2549,6 +2757,14 @@ void HardwareView::mouseUp(const juce::MouseEvent &e)
         const int pos = std::clamp(juce::roundToInt(paramValue("vcaattackdest") * 2.0f), 0, 2);
         const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 2 : 1)) % 3;
         setParamValue("vcaattackdest", float(next) / 2.0f);
+    } else if (m_drag.kind == HitKind::VoiceCount && e.getDistanceFromDragStart() < 4) {
+        const int pos = std::clamp(juce::roundToInt(paramValue("voices") * 2.0f), 0, 2);
+        const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 2 : 1)) % 3;
+        setParamValue("voices", float(next) / 2.0f);
+    } else if (m_drag.kind == HitKind::TimeDiv && e.getDistanceFromDragStart() < 4) {
+        const int pos = std::clamp(juce::roundToInt(paramValue("timediv") * 4.0f), 0, 4);
+        const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 4 : 1)) % 5;
+        setParamValue("timediv", float(next) / 4.0f);
     } else if (m_drag.kind == HitKind::Voices && e.getDistanceFromDragStart() < 4) {
         setParamValue("poly", paramValue("poly") > 0.5f ? 0.0f : 1.0f);
     } else if (m_drag.kind == HitKind::FilterType && e.getDistanceFromDragStart() < 4) {
