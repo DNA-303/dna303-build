@@ -91,7 +91,7 @@ package() { # id
 	# preset that is already there.
 	if [[ -d $ROOT/presets/$id ]]; then
 		mkdir -p "$stage/presets-root/Library/Application Support/Lemus/Presets-$id" "$stage/scripts"
-		cp "$ROOT"/presets/"$id"/*.ro303 "$stage/presets-root/Library/Application Support/Lemus/Presets-$id/"
+		cp -R "$ROOT/presets/$id/." "$stage/presets-root/Library/Application Support/Lemus/Presets-$id/"
 		[[ -f $ROOT/presets/$id/categories.txt ]] && cp "$ROOT/presets/$id/categories.txt" "$stage/presets-root/Library/Application Support/Lemus/Presets-$id/"
 		cat > "$stage/scripts/postinstall" <<EOS
 #!/bin/bash
@@ -100,7 +100,7 @@ home=\$(dscl . -read "/Users/\$user" NFSHomeDirectory | awk '{print \$2}')
 dest="\$home/Library/Application Support/Lemus/Presets/$id"
 src="/Library/Application Support/Lemus/Presets-$id"
 mkdir -p "\$dest"
-cp -n "\$src"/*.ro303 "\$dest"/ 2>/dev/null
+cp -Rn "\$src"/. "\$dest"/ 2>/dev/null
 cp -n "\$src"/categories.txt "\$dest"/ 2>/dev/null
 chown -R "\$user" "\$home/Library/Application Support/Lemus" 2>/dev/null
 exit 0

@@ -11,17 +11,7 @@ jobs:
       - name: Get JUCE
         shell: pwsh
         run: |
-          # The same JUCE as the Mac build: put its commit in a file called .juce-commit (the Mac's third_party/JUCE: git rev-parse HEAD).
-          if (-not (Test-Path third_party/JUCE/CMakeLists.txt)) {
-            if (Test-Path .juce-commit) {
-              $c = (Get-Content .juce-commit -Raw).Trim()
-              git clone https://github.com/juce-framework/JUCE.git third_party/JUCE
-              git -C third_party/JUCE checkout $c
-              if ($LASTEXITCODE) { throw "could not switch JUCE to $c" }
-            } else {
-              git clone --depth 1 https://github.com/juce-framework/JUCE.git third_party/JUCE
-            }
-          }
+          if (-not (Test-Path third_party/JUCE/CMakeLists.txt)) { git clone --depth 1 https://github.com/juce-framework/JUCE.git third_party/JUCE }
       - name: Configure
         shell: pwsh
         run: cmake -S . -B build/release-win -G "Visual Studio 17 2022" -A x64 -DLEMUS_MACHINES=tb303 -DLEMUS_COPY_PLUGINS=OFF

@@ -12,6 +12,7 @@ const juce::Identifier kVersion{"version"};
 const juce::Identifier kMachine{"machine"};
 const juce::Identifier kMachineState{"state"};
 const juce::Identifier kSavedBy{"savedBy"}; // the Lemus release that saved it
+const juce::Identifier kPresetFolder{"presetFolder"}; // the preset bar's sub-folder, if any
 const juce::Identifier kPreset{"preset"};     // the 303 preset bar's current preset name, if any
 constexpr int kStateVersion = 1;
 
@@ -66,6 +67,7 @@ LemusProcessor::LemusProcessor() : AudioProcessor(buses())
 
 LemusProcessor::~LemusProcessor()
 {
+	m_alive->store(false);
 	cancelPendingUpdate();
 	if (m_machine != nullptr)
 		m_machine->removeListener(this);
@@ -380,6 +382,22 @@ void LemusProcessor::install(const lemus::MachineInfo &info, std::unique_ptr<juc
 	jassert(params.size() <= kSlots); // the machine has more parameters than the host has slots
 
 	machine->addListener(this);
+	if (auto *client = dynamic_cast<lemus::PresetPickerClient *>(machine.get()))
+		client->pickRandomPreset = [this](bool quiet) { return selectRandomPreset(quiet); };
+	if (auto *client = dynamic_cast<lemus::PresetPickerClient *>(machine.get()))
+		client->runQuietly = [this](const std::function<void()> &fn) {
+			JUCE_ASSERT_MESSAGE_THREAD
+			m_quietHost.store(true);
+			fn();
+			m_quietHost.store(false);
+			juce::Timer::callAfterDelay(4000, [this, alive = m_alive] { // the host is told the new values once a configure / MIDI-map click is over
+				if (!alive->load())
+					return;
+				for (auto *s : m_slots)
+					if (s->target() != nullptr)
+						s->sendValueChangedMessageToListeners(s->getValue());
+			});
+		};
 	if (m_prepared)
 		configure(*machine);
 
@@ -421,7 +439,7 @@ void LemusProcessor::audioProcessorParameterChanged(juce::AudioProcessor *, int 
 {
 	// A change the machine made itself (its editor, MIDI, a preset): tell the host. Host changes
 	// pass through here too, on their way in from a slot; those don't go back out.
-	if (lemus::SlotParameter::forwardingFromHost() || index < 0 || index >= kSlots)
+	if (lemus::SlotParameter::forwardingFromHost() || m_quietHost.load() || index < 0 || index >= kSlots)
 		return;
 	m_slots[size_t(index)]->sendValueChangedMessageToListeners(newValue);
 }
@@ -462,6 +480,8 @@ void LemusProcessor::getStateInformation(juce::MemoryBlock &destData)
 	state.setProperty(kSavedBy, JucePlugin_VersionString, nullptr);
 	if (const auto preset = presetName(); preset.isNotEmpty())
 		state.setProperty(kPreset, preset, nullptr);
+	if (const auto sub = presetSubfolder(); sub.isNotEmpty())
+		state.setProperty(kPresetFolder, sub, nullptr);
 	if (m_machine != nullptr) {
 		juce::MemoryBlock machineState;
 		m_machine->getStateInformation(machineState);
@@ -482,6 +502,7 @@ void LemusProcessor::setStateInformation(const void *data, int sizeInBytes)
 		return;
 	m_fresh = false;
 	setPresetName(state[kPreset].toString());
+	setPresetSubfolder(state[kPresetFolder].toString());
 	const juce::String id = state[kMachine];
 	juce::MemoryBlock machineState;
 	if (const auto *block = state[kMachineState].getBinaryData())
@@ -517,6 +538,48 @@ juce::String LemusProcessor::saveStateTo(const juce::File &file)
 	return {};
 }
 
+juce::String LemusProcessor::selectRandomPreset(bool quiet)
+{
+	JUCE_ASSERT_MESSAGE_THREAD
+	if (m_info == nullptr)
+		return "RANDOM SELECT: NO MACHINE LOADED";
+	const auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+#if JUCE_MAC
+	                     .getChildFile("Application Support")
+#endif
+	                     .getChildFile("Lemus")
+	                     .getChildFile("Presets")
+	                     .getChildFile(m_info->id);
+	const auto sub = presetSubfolder();
+	auto where = sub.isEmpty() ? dir : dir.getChildFile(sub);
+	if (!where.isDirectory())
+		where = dir;
+	auto files = where.findChildFiles(juce::File::findFiles, false, "*.ro303");
+	if (files.isEmpty())
+		return "RANDOM SELECT: NO PRESETS IN THIS FOLDER";
+	const auto current = presetName();
+	if (files.size() > 1)
+		files.removeIf([&current](const juce::File &f) { return f.getFileNameWithoutExtension() == current; });
+	juce::Random rng;
+	const auto pick = files[rng.nextInt(files.size())];
+	if (quiet)
+		m_quietHost.store(true);
+	const auto error = loadStateFrom(pick);
+	m_quietHost.store(false);
+	if (error.isNotEmpty())
+		return "RANDOM SELECT: " + error;
+	if (quiet) // tell the host the new values a few seconds on, once a configure / MIDI-map click is over
+		juce::Timer::callAfterDelay(4000, [this, alive = m_alive] {
+			if (!alive->load())
+				return;
+			for (auto *s : m_slots)
+				if (s->target() != nullptr)
+					s->sendValueChangedMessageToListeners(s->getValue());
+		});
+	setPresetName(pick.getFileNameWithoutExtension());
+	return "RANDOM SELECT  " + pick.getFileNameWithoutExtension().toUpperCase();
+}
+
 juce::String LemusProcessor::loadStateFrom(const juce::File &file)
 {
 	JUCE_ASSERT_MESSAGE_THREAD
@@ -538,6 +601,18 @@ juce::String LemusProcessor::loadStateFrom(const juce::File &file)
 	const auto *info = lemus::findMachine(id);
 	if (info == nullptr)
 		return file.getFileName() + " is a state of another machine (" + id + "), which DNA-303 doesn't have.";
+	{ // A preset from the preset folder (or one of its sub-folders): RANDOM SELECT then draws from the folder it lives in.
+		const auto presets = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+#if JUCE_MAC
+		                         .getChildFile("Application Support")
+#endif
+		                         .getChildFile("Lemus").getChildFile("Presets").getChildFile(info->id);
+		const auto parent = file.getParentDirectory();
+		if (parent == presets)
+			setPresetSubfolder({});
+		else if (parent.getParentDirectory() == presets)
+			setPresetSubfolder(parent.getFileName());
+	}
 	juce::MemoryBlock machineState;
 	if (const auto *block = state[kMachineState].getBinaryData())
 		machineState = *block;

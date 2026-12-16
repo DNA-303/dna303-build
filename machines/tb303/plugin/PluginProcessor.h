@@ -7,9 +7,11 @@
 #include "tb303/core/voice.h"
 
 #include "host/Artwork.h"
+#include "host/Machine.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <array>
+#include <memory>
 #include <atomic>
 #include <limits>
 
@@ -17,7 +19,7 @@
 // board model. MIDI notes play the voice directly (velocity >= 100 accents, legato slides),
 // like Roland's own software with KEYBOARD on. With SYNC on, the host transport is the DIN
 // sync input (run level and 24 ppqn clock); otherwise RUN/STOP and TEMPO run the unit.
-class TB303Processor : public juce::AudioProcessor, public lemus::ArtworkUser, private juce::AsyncUpdater {
+class TB303Processor : public juce::AudioProcessor, public lemus::ArtworkUser, public lemus::PresetPickerClient, public lemus::MpeClient, private juce::AsyncUpdater {
 public:
 	// rom: the CPU's 2 KB mask ROM (d650c-133.ic8); without it the machine stays silent.
 	// artwork: the panel's brand marks (host/Artwork.h), none by default.
@@ -25,6 +27,10 @@ public:
 	~TB303Processor() override { cancelPendingUpdate(); }
 
 	void prepareToPlay(double sampleRate, int samplesPerBlock) override;
+	// DELAY SYNC: the TIME knob steps through these note values (in beats) when synced.
+	static int delayDivIndex(float t) { return t < 0.0f ? 0 : t >= 1.0f ? 6 : int(t * 7.0f); }
+	static const char *delayDivName(int i) { static const char *const n[7] = {"1/16", "1/8T", "1/8", "1/8.", "1/4", "1/4.", "1/2"}; return n[i < 0 ? 0 : i > 6 ? 6 : i]; }
+	static double delayDivBeats(int i) { static const double b[7] = {0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 1.5, 2.0}; return b[i < 0 ? 0 : i > 6 ? 6 : i]; }
 	void releaseResources() override {}
 	bool isBusesLayoutSupported(const BusesLayout &layouts) const override;
 	void processBlock(juce::AudioBuffer<float> &, juce::MidiBuffer &) override;
@@ -73,6 +79,13 @@ public:
 	// renders offline). Set it from the interface only; the audio thread just reads it.
 	enum Quality { kEco = 0, kNormal = 1, kHigh = 2, kBounce = 3 };
 	static int quality() { return qualityAtomic().load(); }
+	// MPE (MIDI Polyphonic Expression), one setting for the whole plugin like QUALITY, set from the MENU.
+	// On: channel 1 is the master channel (pitch wheel +-2, applies to every note); a note on channels 2-16
+	// bends (+-48 semitones), slides (CC 74: CUT OFF) and presses (channel pressure: ENV MOD) on its own.
+	// Off: the pitch wheel on any channel bends every note +-2 semitones; CC 74 stays the CUT OFF knob.
+	static std::atomic<bool> &mpeAtomic();
+	bool mpeOn() const override { return mpeAtomic().load(); }
+	void setMpe(bool on) override;
 	static void setQuality(int q);
 	// Oversampling stages for a quality, given the stage count NORMAL uses at this host rate.
 	static int stagesFor(int quality, int baseStages, bool offline, bool poly = false);
@@ -107,7 +120,30 @@ public:
 	juce::String exportPatternMidi(const juce::File &file, juce::String &info);
 	// PATCH RANDOM: new random values for the sound (knobs and sound switches; not volume, tuning, tempo,
 	// sync, voices, quality or the hardware trims). Message thread. Also host parameter "patchrandom".
-	juce::String randomizePatch();
+	juce::String randomizePatch(int style = 0);
+	// RANDOM SELECT: the host loads a random preset from the preset folder. Message thread. Also host
+	// parameter "selectrandom" (a rising edge through 0.5: an automation lane or a MIDI-mapped button).
+	juce::String randomizeSelect(bool quiet = false)
+	{
+		return pickRandomPreset ? pickRandomPreset(quiet) : juce::String("RANDOM SELECT: NOT AVAILABLE HERE");
+	}
+	// The panel's RANDOM SELECT button: it moves the host parameter "selectrandom" (so a host's configure
+	// or MIDI-map mode sees that parameter and nothing else), then picks the preset itself.
+	juce::String pressSelect();
+	// The panel's RANDOM PATCH button, the same way: it moves the host parameter "patchrandom" (so a host's configure or MIDI-map
+	// mode sees that parameter and not every knob the patch changes), then randomizes the patch without telling the host of each knob.
+	juce::String pressPatch(int style = 0);
+	// The user wavetable (USER WAVE): loaded from a dropped .wav on the message thread, kept in the project's state. wavetable() is
+	// null until one is loaded; the audio thread only ever reads the pointer, and replaced tables are kept alive a while after.
+	juce::String loadWavetable(const juce::File &file); // "" or what went wrong
+	// The ten built-in tables (core/factorywaves.h): build one and make it the user wavetable (message thread only), or find which one
+	// is loaded (-1: none of them).
+	static int factoryCount();
+	static juce::String factoryName(int index);
+	void loadFactoryTable(int index);
+	int factoryIndex() const;
+	void clearWavetable();
+	std::shared_ptr<const tb303::WaveTable> wavetable() const { const juce::SpinLock::ScopedLockType l(m_tableLock); return m_table; }
 	// RANDOM / WILD / SAFE as host parameters ("genrandom", "genwild", "gensafe"): a rising edge past 0.5
 	// (an automation lane, a MIDI-mapped button, a Max for Live LFO) writes a new pattern, as the panel's
 	// buttons do. takeGenFlash lets the panel light the button that was triggered.
@@ -185,11 +221,37 @@ private:
     std::atomic<float> *m_poly = nullptr, *m_vcaAttack = nullptr, *m_vcaAttackDest = nullptr, *m_vcfAttack = nullptr;
     bool m_polyOn = false;
     std::atomic<float> *m_voicesParam = nullptr, *m_timeDivParam = nullptr;
-    std::atomic<float> *m_genParam[4] = {nullptr, nullptr, nullptr, nullptr};
-    float m_genPrev[4] = {0, 0, 0, 0};
+    static constexpr int kGenParams = 5; // genrandom, genwild, gensafe, patchrandom, selectrandom
+    std::atomic<bool> m_selectFromPanel{false}, m_patchFromPanel{false};
+    juce::RangedAudioParameter *m_patchParam = nullptr;
+    // DELAY: a stereo ping-pong echo (SHIFT-click TIME to sync it: the knob then picks a note value of the tempo) on the output (TIME, FEEDBACK, MIX knobs); MIX at zero bypasses it.
+    std::atomic<float> *m_dlyTime = nullptr, *m_dlyFeedback = nullptr, *m_dlyMix = nullptr, *m_dlySync = nullptr;
+    std::vector<float> m_dlyBuf[2];
+    int m_dlyPos = 0;
+    float m_dlyLp[2] = {0.0f, 0.0f};
+    double m_dlyTimeSm = 0.3;
+    float m_dlyMixSm = 0.0f, m_dlyFbSm = 0.0f;
+    bool m_dlyActive = false;
+    std::atomic<float> *m_smooth = nullptr, *m_userWave = nullptr, *m_wavePos = nullptr, *m_userLevel = nullptr;
+    std::atomic<float> *m_driveShape = nullptr, *m_drivePost = nullptr, *m_envInvert = nullptr, *m_driveTight = nullptr, *m_filterHp = nullptr;
+    std::atomic<float> *m_unisonOn = nullptr, *m_unisonVoices = nullptr, *m_unisonSpread = nullptr, *m_stereoSpread = nullptr;
+    // S. SPREAD: a stereo widener on the output: the sound and a copy of it a quarter-cycle apart in phase at every
+    // frequency (two all-pass chains), added to the left and subtracted from the right
+    double m_stXa[4][2] = {}, m_stYa[4][2] = {}, m_stXb[4][2] = {}, m_stYb[4][2] = {};
+    double m_stPrev = 0.0, m_stLp = 0.0, m_stEl = 0.0, m_stEr = 0.0, m_stGl = 1.0, m_stGr = 1.0;
+    double m_stW = 0.0;
+    void widenStereo(float *l, float *r, int n);
+    mutable juce::SpinLock m_tableLock;
+    std::shared_ptr<const tb303::WaveTable> m_table;
+    std::vector<std::shared_ptr<const tb303::WaveTable>> m_retired; // replaced tables, kept alive so a block still reading one is safe
+    std::atomic<const tb303::WaveTable *> m_tablePtr{nullptr};
+    void setTable(std::shared_ptr<const tb303::WaveTable> t);
+    juce::RangedAudioParameter *m_selectParam = nullptr;
+    std::atomic<float> *m_genParam[kGenParams] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    float m_genPrev[kGenParams] = {0, 0, 0, 0, 0};
     std::atomic<bool> m_genPrimed{false}; // the first block after prepare / a state load only takes the lane's level as read
     std::atomic<int> m_genRequest{0};
-    std::array<std::atomic<bool>, 4> m_genFlash{};
+    std::array<std::atomic<bool>, 5> m_genFlash{};
     void handleAsyncUpdate() override;
     int m_polyVoices = 4;
     float m_polyGainNow = 0.6f;
@@ -199,11 +261,31 @@ private:
     float polyGain() const { const int n = polyVoiceCount(); return n >= 4 ? 0.6f : n == 3 ? 0.7f : 0.85f; }
     double timeDivFactor() const
     {
-        static constexpr double kF[5] = {0.5, 2.0 / 3.0, 1.0, 1.5, 2.0};
-        return m_timeDivParam ? kF[juce::jlimit(0, 4, int(m_timeDivParam->load() + 0.5f))] : 1.0;
+        static constexpr double kF[6] = {0.5, 2.0 / 3.0, 1.0, 1.5, 2.0, 0.25};
+        return m_timeDivParam ? kF[juce::jlimit(0, 5, int(m_timeDivParam->load() + 0.5f))] : 1.0;
     }
     tb303::MidiDriver m_polyMidi[4];
     int m_slotNote[4] = {-1, -1, -1, -1};
+    // MPE / pitch wheel state (message-handling thread = the audio thread). Channels are 1..16.
+    float m_masterBend = 0.0f;                 // semitones, every note
+    // TRANSPOSE FROM MIDI: while the internal sequencer runs (CPU ROM loaded, POLY off) a MIDI key does not play the voice; it moves the
+    // pattern so that its root is that key. Middle C (note 60) leaves the pattern as written; releasing the key puts it back.
+    bool m_seqPlaying = false;                 // the internal sequencer is running (set once per sample)
+    float m_xposeSemis = 0.0f;                 // semitones the pattern is moved by right now
+    bool m_xposeNote[128] = {};                // notes that were taken as a transposition (so their release is too)
+    int m_xposeStack[32] = {};                 // those notes, oldest first: the newest sets the root
+    int m_xposeCount = 0;
+    void xposePush(int note);
+    void xposeRemove(int note);
+    float m_chBend[17] = {};                   // semitones, per member channel
+    float m_chSlide[17] = {};                  // -1..1 (CC 74 around 64)
+    float m_chPress[17] = {};                  // 0..1 (channel pressure)
+    int m_noteCh[128] = {};                    // the channel each note last started on (0: none)
+    int m_slotCh[4] = {0, 0, 0, 0};            // the channel each POLY voice's note is on
+    int m_monoCh = 0;                          // the channel of the note the mono voice is on
+    int m_pendingCh = 0;                       // the channel of the note being dealt
+    tb303::Controls m_blockControls;           // this block's controls, before the live offsets
+    void applyMpe();                           // the live offsets into each voice's controls
     uint32_t m_slotAge[4] = {};
     uint32_t m_polyClock = 0;
     struct Extra {
@@ -221,7 +303,7 @@ private:
     void updateExtras();
     bool m_droneOn = false;
     int m_droneNote = 36; // the last note played: what DRONE holds (C2 until one is)
-    std::atomic<float> *m_tempo, *m_waveform, *m_subLevel, *m_subOctave, *m_subFineTune, *m_subWaveMorph, *m_subSync, *m_mode, *m_track, *m_lfoRate, *m_lfoWave, *m_lfoDepth, *m_lfoMode, *m_lfoDest, *m_lfo2Rate, *m_lfo2Depth, *m_lfo2Dest, *m_lfo2Wave, *m_lfo2Mode, *m_sync, *m_fullCutOff, *m_sweepSpeed, *m_accentSweepMode, *m_filterSlope, *m_filterMode, *m_filterType, *m_resonanceRange;
+    std::atomic<float> *m_tempo, *m_waveform, *m_subLevel, *m_subOctave, *m_subFineTune, *m_subWaveMorph, *m_subSync, *m_sid, *m_sidPw, *m_softSync, *m_subPitchEnv, *m_mode, *m_track, *m_lfoRate, *m_lfoWave, *m_lfoDepth, *m_lfoMode, *m_lfoDest, *m_lfo2Rate, *m_lfo2Depth, *m_lfo2Dest, *m_lfo2Wave, *m_lfo2Mode, *m_sync, *m_fullCutOff, *m_sweepSpeed, *m_accentSweepMode, *m_filterSlope, *m_filterMode, *m_filterType, *m_resonanceRange;
 	std::array<std::atomic<float> *, 6> m_trims{};
 
 	tb303::Machine m_machine;

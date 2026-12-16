@@ -1876,13 +1876,28 @@ private:
 const char *const kFavFilter = "*FAVES*";
 const char *const kCategories[] = {"BASS", "LEAD", "ACID", "ARP", "PAD", "KEYS", "DRUMS", "FX", "SEQ", "OTHER"};
 
+// A preset can wear several labels at once (ACID + SEQ, say): they are kept as one comma-separated string, in the order of kCategories.
+inline bool catHas(const juce::String &list, const juce::String &c) { return juce::StringArray::fromTokens(list, ",", "").contains(c); }
+inline juce::String catSet(const juce::String &list, const juce::String &c, bool on)
+{
+	const auto have = juce::StringArray::fromTokens(list, ",", "");
+	juce::String out;
+	for (auto *k : kCategories)
+		if ((have.contains(k) && juce::String(k) != c) || (on && juce::String(k) == c))
+			out << (out.isEmpty() ? "" : ",") << k;
+	return out;
+}
+inline juce::String catToggle(const juce::String &list, const juce::String &c) { return catSet(list, c, !catHas(list, c)); }
+inline juce::String catShow(const juce::String &list) { return list.replace(",", "/"); }
+inline juce::String catFirst(const juce::String &list) { return list.upToFirstOccurrenceOf(",", false, false); }
+
 class PresetPage final : public juce::Component {
 public:
 	struct Entry {
 		juce::String name, cat;
 		bool fav = false;
 	};
-	enum Cmd { kSave = 1, kSaveAs, kLabel, kRename, kDelete, kImport, kFolder, kRandom, kLoadBase = 1000, kDeleteBase = 3000 };
+	enum Cmd { kSave = 1, kSaveAs, kLabel, kRename, kDelete, kImport, kFolder, kRandom, kMove, kNewFolder, kFolderBase = 500, kLoadBase = 1000, kDeleteBase = 3000 };
 
 	PresetPage(std::vector<Entry> entries, juce::String current, juce::String filter, int width, int height)
 	    : m_entries(std::move(entries)), m_current(std::move(current)), m_filter(std::move(filter))
@@ -1894,11 +1909,23 @@ public:
 
 	// Called when a preset is dropped on a category chip: (preset name, category). The page stays open.
 	std::function<void(const juce::String &, const juce::String &)> onDrop;
+	// Called when a preset is dropped on a folder tab: (preset name, folder: 0 = MAIN, then the sub-folders in order).
+	std::function<void(const juce::String &, int)> onDropFolder;
 	// Called when a star is clicked: (preset name, now a favourite?).
 	std::function<void(const juce::String &, bool)> onFav;
 
+	// The folder tabs: MAIN, then one per sub-folder, then + NEW FOLDER. `active` is the one in use (0 = MAIN).
+	void setFolders(const juce::StringArray &names, int active)
+	{
+		m_folderNames = names;
+		m_activeFolder = active;
+		rebuild();
+	}
+
 	int chosen() const { return m_chosen; }
 	juce::String filter() const { return m_filter; }
+	bool sortLabel() const { return m_sortLabel; }
+	void setSortLabel(bool on) { m_sortLabel = on; rebuild(); }
 	// The index (in the entries it was built with) of the preset chosen, or -1.
 	int chosenPreset() const { return m_chosen >= kLoadBase && m_chosen < kDeleteBase ? m_chosen - kLoadBase : -1; }
 	// The index of the preset whose X was clicked, or -1.
@@ -1914,7 +1941,7 @@ public:
 			const int hx = kPad + px::textWidth("PRESETS", kUnit, true) + 16;
 			const int hw = m_close.getX() - 14 - px::textWidth(count, kUnit, false) - 16 - hx;
 			if (hw > 60)
-				px::drawFit(g, m_dragging ? "DROP IT ON A LABEL ABOVE" : "DRAG A PRESET ONTO A LABEL", {hx, m_titleY + 6, hw, 14}, 1, false, px::grey);
+				px::drawFit(g, m_dragging ? "DROP IT ON A LABEL OR A FOLDER" : "DRAG A PRESET ONTO A LABEL OR FOLDER", {hx, m_titleY + 6, hw, 14}, 1, false, px::grey);
 		}
 		px::drawText(g, count, m_close.getX() - 14 - px::textWidth(count, kUnit, false), m_titleY + 8, kUnit, false, px::grey);
 		drawButton(g, m_close, "X", false, m_hover == kHitClose);
@@ -1929,6 +1956,16 @@ public:
 			if (m_dragging && isCat && !target) {
 				g.setColour(px::warn);
 				g.drawRect(m_chips[i].expanded(2), 1); // every label is a place to drop
+			}
+		}
+		for (size_t i = 0; i < m_folders.size(); ++i) {
+			const bool isNew = i + 1 == m_folders.size();
+			const juce::String text = isNew ? "+ NEW FOLDER" : i == 0 ? "MAIN" : m_folderNames[int(i) - 1].toUpperCase();
+			const bool dropTarget = m_dragging && !isNew && int(i) != m_activeFolder;
+			drawButton(g, m_folders[i], text, (!isNew && int(i) == m_activeFolder) || (dropTarget && m_dropFolder == int(i)), m_hover == kHitFolder + int(i) && !m_dragging);
+			if (dropTarget && m_dropFolder != int(i)) {
+				g.setColour(px::warn);
+				g.drawRect(m_folders[i].expanded(2), 1); // every other folder is a place to drop
 			}
 		}
 		px::drawBox(g, m_searchBox, 2, px::black, m_query.isEmpty() ? px::grey : px::white);
@@ -1967,14 +2004,42 @@ const auto ink = hov ? px::black : px::white;
 const bool cur = e.name == m_current;
 				if (cur)
 					px::drawIcon(g, px::Icon::Tick, {r.getX() + 6, r.getY(), 18, r.getHeight()}, kUnit, ink);
-				const int tagW = px::textWidth(e.cat.isEmpty() ? "-" : e.cat, kUnit, true) + 2 * kPad;
+				const int tagW = px::textWidth(e.cat.isEmpty() ? "-" : catShow(e.cat), kUnit, true) + 2 * kPad;
 				px::drawFit(g, e.name, r.withTrimmedLeft(28).withTrimmedRight(tagW + 6), kUnit, true, ink);
-				px::drawFit(g, e.cat.isEmpty() ? "-" : e.cat, r.removeFromRight(tagW).withTrimmedRight(kPad), kUnit, true,
+				px::drawFit(g, e.cat.isEmpty() ? "-" : catShow(e.cat), r.removeFromRight(tagW).withTrimmedRight(kPad), kUnit, true,
 				            hov ? px::black : e.cat.isEmpty() ? px::grey : px::warn, false);
 			}
 		}
 		px::drawDots(g, kPad, m_actionsTop - 6, getWidth() - 2 * kPad, kUnit, px::grey);
-		static const char *labels[] = {"SAVE", "SAVE AS", "LABEL", "RENAME", "DELETE", "IMPORT", "FOLDER", "RANDOM"};
+		if (m_logoArea.getWidth() > 0) { // the DNA helix in the empty corner: drawn as vector art, so it is crisp at any scale
+			const auto a = m_logoArea.toFloat().reduced(1.5f);
+			const float cx = a.getCentreX(), cy = a.getCentreY(), R = 0.5f * juce::jmin(a.getWidth(), a.getHeight());
+			g.setColour(px::white);
+			g.drawEllipse(cx - R, cy - R, 2 * R, 2 * R, 1.6f); // the ring
+			const float top = cy - 0.66f * R, bot = cy + 0.66f * R, amp = 0.30f * R;
+			constexpr int steps = 60;
+			constexpr float turns = 2.2f * juce::MathConstants<float>::twoPi;
+			auto strandX = [&](int i, float sign) {
+				const float t = float(i) / float(steps);
+				return cx + sign * amp * std::sin(turns * t);
+			};
+			auto strandY = [&](int i) { return top + (bot - top) * float(i) / float(steps); };
+			for (int i = 3; i < steps; i += 5) { // the rungs
+				const float x1 = strandX(i, 1.0f), x2 = strandX(i, -1.0f);
+				g.setColour(px::white.withAlpha(0.65f));
+				g.drawLine(x1, strandY(i), x2, strandY(i), 1.0f);
+			}
+			for (int s = 0; s < 2; ++s) { // the two strands, the one in front thicker
+				juce::Path path;
+				for (int i = 0; i <= steps; ++i) {
+					const float x = strandX(i, s ? -1.0f : 1.0f), y = strandY(i);
+					if (i == 0) path.startNewSubPath(x, y); else path.lineTo(x, y);
+				}
+				g.setColour(px::white);
+				g.strokePath(path, juce::PathStrokeType(1.7f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+			}
+		}
+		static const char *labels[] = {"SAVE", "SAVE AS", "LABEL", "RENAME", "DELETE", "IMPORT", "FOLDER", "RANDOM", "MOVE"};
 		for (size_t i = 0; i < m_actions.size(); ++i)
 			drawButton(g, m_actions[i], labels[i], false, m_hover == kHitAction + int(i), (i == 2 || i == 3 || i == 4) && m_current.isEmpty());
 		if (m_dragging && m_dragRow >= 0) { // the preset being carried
@@ -2001,6 +2066,10 @@ const bool cur = e.name == m_current;
 				m_dragPos = e.getPosition();
 				const int h = hitAt(e.getPosition());
 m_dropChip = h >= kHitChip + 2 && h < kHitChip + int(m_chips.size()) - 1 ? h - kHitChip : -1;
+				{ // a folder tab (not the one open, not + NEW FOLDER)
+					const int f = h >= kHitFolder && h < kHitClose ? h - kHitFolder : -1;
+					m_dropFolder = f >= 0 && f + 1 < int(m_folders.size()) && f != m_activeFolder ? f : -1;
+				}
 				repaint();
 				return;
 			}
@@ -2012,12 +2081,18 @@ m_dropChip = h >= kHitChip + 2 && h < kHitChip + int(m_chips.size()) - 1 ? h - k
 	void mouseUp(const juce::MouseEvent &e) override
 	{
 		if (m_dragging) {
-			const int row = m_dragRow, chip = m_dropChip;
+			const int row = m_dragRow, chip = m_dropChip, folder = m_dropFolder;
 			m_dragging = false;
-			m_dragRow = m_dropChip = m_pressed = -1;
+			m_dragRow = m_dropChip = m_dropFolder = m_pressed = -1;
+			if (folder >= 0 && row >= 0 && row < int(m_shown.size())) {
+				if (onDropFolder)
+					onDropFolder(m_entries[size_t(m_shown[size_t(row)])].name, folder);
+				repaint();
+				return;
+			}
 if (chip >= 2 && row >= 0 && row < int(m_shown.size())) {
 auto &entry = m_entries[size_t(m_shown[size_t(row)])];
-entry.cat = kCategories[chip - 2];
+entry.cat = catSet(entry.cat, kCategories[chip - 2], true); // dropping on a label adds it (a preset can have several)
 				if (onDrop)
 					onDrop(entry.name, entry.cat);
 				rebuild(); // the list may be filtered: the preset leaves it if it moved elsewhere
@@ -2076,7 +2151,7 @@ entry.cat = kCategories[chip - 2];
 
 private:
 	static constexpr int kUnit = 2, kBorder = 2, kPad = 12, kRow = 26, kButton = 26;
-	static constexpr int kHitClose = 5000, kHitChip = 5100, kHitRow = 6000, kHitAction = 9000, kHitDel = 20000, kHitStar = 30000, kDelWidth = 30;
+	static constexpr int kHitFolder = 4000, kHitClose = 5000, kHitChip = 5100, kHitRow = 6000, kHitAction = 9000, kHitDel = 20000, kHitStar = 30000, kDelWidth = 30;
 
 	void drawButton(juce::Graphics &g, juce::Rectangle<int> r, const juce::String &text, bool on, bool hover, bool dim = false) const
 	{
@@ -2120,12 +2195,12 @@ private:
 	{
 		m_shown.clear();
 		for (size_t i = 0; i < m_entries.size(); ++i)
-if ((m_filter.isEmpty() || (m_filter == kFavFilter ? m_entries[i].fav : m_entries[i].cat == m_filter)) && (m_query.isEmpty() || m_entries[i].name.containsIgnoreCase(m_query)))
+if ((m_filter.isEmpty() || (m_filter == kFavFilter ? m_entries[i].fav : catHas(m_entries[i].cat, m_filter))) && (m_query.isEmpty() || m_entries[i].name.containsIgnoreCase(m_query)))
 				m_shown.push_back(int(i));
 if (m_sortLabel) { // grouped by label (BASS first ... unlabelled last), A-Z inside each group
 	auto rank = [this](int i) {
 		for (int c = 0; c < int(sizeof(kCategories) / sizeof(kCategories[0])); ++c)
-			if (m_entries[size_t(i)].cat == kCategories[c])
+			if (catFirst(m_entries[size_t(i)].cat) == kCategories[c])
 				return c;
 		return 99;
 	};
@@ -2141,13 +2216,23 @@ std::vector<juce::String> chipLabels{"ALL", "FAVES"};
 for (auto *c : kCategories)
 	chipLabels.push_back(c);
 chipLabels.push_back(m_sortLabel ? "BY LABEL" : "A-Z");
+		std::vector<juce::String> folderLabels{"MAIN"};
+		for (const auto &n : m_folderNames)
+			folderLabels.push_back(n.toUpperCase());
+		folderLabels.push_back("+ NEW FOLDER");
+		int foldersBottom = 0;
+		m_folders = flow(folderLabels, m_titleY + 34, w, foldersBottom);
 		int chipsBottom = 0;
-		m_chips = flow(chipLabels, m_titleY + 34, w, chipsBottom);
-		std::vector<juce::String> actionLabels{"SAVE", "SAVE AS", "LABEL", "RENAME", "DELETE", "IMPORT", "FOLDER", "RANDOM"};
+		m_chips = flow(chipLabels, foldersBottom + 8, w, chipsBottom);
+		std::vector<juce::String> actionLabels{"SAVE", "SAVE AS", "LABEL", "RENAME", "DELETE", "IMPORT", "FOLDER", "RANDOM", "MOVE"};
 		int actionsBottom = 0;
-		auto acts = flow(actionLabels, 0, w, actionsBottom);
+		const int kLogo = 60;
+		auto acts = flow(actionLabels, 0, w - kLogo - 8, actionsBottom); // the corner on the right is left for the helix
+		if (!m_logo.isValid())
+			m_logo = juce::PNGImageFormat::loadFrom(dna_about_art::kPng, size_t(dna_about_art::kPngSize));
 		const int actionsHeight = actionsBottom;
 		m_actionsTop = h - kBorder - kPad - actionsHeight;
+		m_logoArea = {w - kBorder - kPad - kLogo, h - kBorder - kPad - kLogo, kLogo, kLogo};
 		m_actions.clear();
 		for (auto r : acts)
 			m_actions.push_back(r.translated(0, m_actionsTop));
@@ -2162,6 +2247,9 @@ chipLabels.push_back(m_sortLabel ? "BY LABEL" : "A-Z");
 	{
 		if (m_close.contains(p))
 			return kHitClose;
+		for (size_t i = 0; i < m_folders.size(); ++i)
+			if (m_folders[i].contains(p))
+				return kHitFolder + int(i);
 		for (size_t i = 0; i < m_chips.size(); ++i)
 			if (m_chips[i].contains(p))
 				return kHitChip + int(i);
@@ -2194,7 +2282,11 @@ return p.x >= m_listArea.getRight() - kDelWidth ? kHitDel + k : p.x >= m_listAre
 
 	void activate(int h)
 	{
-		if (h == kHitClose) {
+		if (h >= kHitFolder && h < kHitClose) {
+			const int i = h - kHitFolder;
+			m_chosen = i + 1 == int(m_folders.size()) ? int(kNewFolder) : int(kFolderBase) + i;
+			exitModalState(1);
+		} else if (h == kHitClose) {
 			exitModalState(0);
 } else if (h >= kHitStar) {
 	auto &e = m_entries[size_t(m_shown[size_t(h - kHitStar)])];
@@ -2209,8 +2301,10 @@ m_chosen = kDeleteBase + m_shown[size_t(h - kHitDel)];
 const int i = h - kHitChip;
 if (i == int(m_chips.size()) - 1)
 	m_sortLabel = !m_sortLabel;
-else
-	m_filter = i == 0 ? juce::String() : i == 1 ? juce::String(kFavFilter) : juce::String(kCategories[i - 2]);
+else {
+	const juce::String picked = i == 0 ? juce::String() : i == 1 ? juce::String(kFavFilter) : juce::String(kCategories[i - 2]);
+	m_filter = (picked.isNotEmpty() && picked == m_filter) ? juce::String() : picked; // the chip already on: click it again to go back to ALL
+}
 m_first = 0;
 			rebuild();
 		} else if (h >= kHitRow && h < kHitAction) {
@@ -2225,12 +2319,16 @@ m_first = 0;
 	std::vector<Entry> m_entries;
 	juce::String m_current, m_filter;
 	std::vector<int> m_shown;
-	std::vector<juce::Rectangle<int>> m_chips, m_actions;
+	std::vector<juce::Rectangle<int>> m_chips, m_actions, m_folders;
+	juce::StringArray m_folderNames;
+	int m_activeFolder = 0;
+	juce::Image m_logo;
+	juce::Rectangle<int> m_logoArea;
 	juce::Rectangle<int> m_close, m_listArea, m_searchBox;
 	juce::String m_query;
 	int m_titleY = 0, m_actionsTop = 0, m_first = 0, m_hover = -1, m_pressed = -1, m_chosen = -1;
 bool m_dragging = false, m_sortLabel = false;
-int m_dragRow = -1, m_dropChip = -1;
+int m_dragRow = -1, m_dropChip = -1, m_dropFolder = -1;
 	juce::Point<int> m_dragPos;
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PresetPage)
@@ -2243,9 +2341,12 @@ public:
 	struct Options {
 		juce::String title, message, okLabel = "OK", name, cat;
 		bool withName = false, withCats = false;
+		bool withFolders = false;   // a row of the user's preset folders to save into (MAIN first)
+		juce::StringArray folders;  // the sub-folders
+		juce::String folder;        // the one chosen at first (empty: MAIN)
 	};
 
-	PixelDialog(Options o, int maxWidth) : m_o(std::move(o)), m_name(m_o.name), m_cat(m_o.cat)
+	PixelDialog(Options o, int maxWidth) : m_o(std::move(o)), m_name(m_o.name), m_cat(m_o.cat), m_folder(m_o.folder)
 	{
 		m_w = juce::jlimit(240, 520, maxWidth);
 		layout();
@@ -2256,6 +2357,7 @@ public:
 	bool accepted() const { return m_ok; }
 	juce::String name() const { return m_name; }
 	juce::String cat() const { return m_cat; }
+	juce::String folder() const { return m_folder; }
 
 	void paint(juce::Graphics &g) override
 	{
@@ -2280,7 +2382,14 @@ public:
 		if (m_o.withCats) {
 			px::drawText(g, "WHAT KIND OF SOUND IS IT?", kPad, m_catLabelY, 1, true, px::grey);
 			for (size_t i = 0; i < m_chips.size(); ++i)
-				drawButton(g, m_chips[i], kCategories[i], m_cat == kCategories[i], m_hover == 10 + int(i));
+				drawButton(g, m_chips[i], kCategories[i], catHas(m_cat, kCategories[i]), m_hover == 10 + int(i));
+		}
+		if (m_o.withFolders) {
+			px::drawText(g, "SAVE IN WHICH FOLDER?", kPad, m_folderLabelY, 1, true, px::grey);
+			for (size_t i = 0; i < m_folderChips.size(); ++i) {
+				const juce::String f = i == 0 ? juce::String() : m_o.folders[int(i) - 1];
+				drawButton(g, m_folderChips[i], i == 0 ? juce::String("MAIN") : f.toUpperCase(), m_folder == f, m_hover == 100 + int(i));
+			}
 		}
 		px::drawDots(g, kPad, m_buttonsY - 10, getWidth() - 2 * kPad, kUnit, px::grey);
 		drawButton(g, m_cancel, "CANCEL", false, m_hover == 1);
@@ -2299,9 +2408,11 @@ public:
 			} else if (h == 2) {
 				m_ok = true;
 				exitModalState(1);
+			} else if (h >= 100) {
+				m_folder = h == 100 ? juce::String() : m_o.folders[h - 101];
+				repaint();
 			} else if (h >= 10) {
-				const juce::String c = kCategories[h - 10];
-				m_cat = m_cat == c ? juce::String() : c; // click the chosen one again to clear it
+				m_cat = catToggle(m_cat, kCategories[h - 10]); // each click adds or removes a label: pick as many as describe the sound
 				repaint();
 			} else if (h == 3) {
 				grabKeyboardFocus();
@@ -2371,6 +2482,8 @@ private:
 		if (m_okRect.contains(p)) return 2;
 		for (size_t i = 0; i < m_chips.size(); ++i)
 			if (m_chips[i].contains(p)) return 10 + int(i);
+		for (size_t i = 0; i < m_folderChips.size(); ++i)
+			if (m_folderChips[i].contains(p)) return 100 + int(i);
 		if (m_o.withName && m_field.contains(p)) return 3;
 		return -1;
 	}
@@ -2423,6 +2536,23 @@ private:
 			}
 			y += kButton + 14;
 		}
+		m_folderChips.clear();
+		if (m_o.withFolders) {
+			m_folderLabelY = y;
+			y += 16;
+			int x = kPad;
+			for (int i = 0; i <= m_o.folders.size(); ++i) {
+				const auto label = i == 0 ? juce::String("MAIN") : m_o.folders[i - 1].toUpperCase();
+				const int w = px::textWidth(label, kUnit, true) + 22;
+				if (x + w > m_w - kPad && x > kPad) {
+					x = kPad;
+					y += kButton + 6;
+				}
+				m_folderChips.push_back({x, y, w, kButton});
+				x += w + 8;
+			}
+			y += kButton + 14;
+		}
 		y += 10;
 		m_buttonsY = y;
 		const int bw = 110;
@@ -2432,7 +2562,9 @@ private:
 	}
 
 	Options m_o;
-	juce::String m_name, m_cat;
+	juce::String m_name, m_cat, m_folder;
+	int m_folderLabelY = 0;
+	std::vector<juce::Rectangle<int>> m_folderChips;
 	int m_w = 400, m_msgY = 0, m_nameLabelY = 0, m_catLabelY = 0, m_buttonsY = 0, m_hover = -1, m_pressed = -1;
 	bool m_ok = false, m_blink = true;
 	std::vector<juce::String> m_lines;
@@ -2591,6 +2723,7 @@ public:
 		case Hit::Field:
 		case Hit::Browse: showPresetPage(); break;
 		case Hit::Save: quickSave(); break;
+		case Hit::Init: askInit(); break;
 		case Hit::Update: m_onWhatsNew(); break;
 		case Hit::Menu: showMainMenu(); break;
 		case Hit::None: break;
@@ -2675,11 +2808,11 @@ private:
 	// ---- the TB-303's bar: black, pixel letters. A preset field with arrows, save and browse on the
 	// left; the notice (or the without-ROM warning) after them; UPDATE and MENU on the right. ----
 	static constexpr int kUnit = 2;
-	enum class Hit { None, Prev, Field, Next, Save, Browse, Update, Menu };
+	enum class Hit { None, Prev, Field, Next, Save, Browse, Init, Update, Menu };
 	struct Rects {
-		juce::Rectangle<int> prev, field, next, save, browse, update, menu, status;
+		juce::Rectangle<int> prev, field, next, save, browse, init, update, menu, status;
 	};
-	enum Command { kSave = 1, kSaveAs, kRename, kDelete, kImport, kFolder, kState = 20, kRoms, kAbout, kUpdate, kSkin, kSkinBase = 100, kPresetBase = 1000 };
+	enum Command { kSave = 1, kSaveAs, kRename, kDelete, kImport, kFolder, kNewFolder, kState = 20, kRoms, kAbout, kUpdate, kSkin, kSkinFlip = 90, kSkinBase = 100, kPresetBase = 1000 };
 
 	void layoutPixel()
 	{
@@ -2696,6 +2829,7 @@ private:
 		m_r.next = take(22);
 		m_r.save = take(26);
 		m_r.browse = take(26);
+		m_r.init = take(26); // INIT: the sound back to the original 303 settings
 		int right = getWidth() - 6;
 		const int menuW = px::textWidth("MENU", kUnit, true) + 16;
 		m_r.menu = {right - menuW, y, menuW, h};
@@ -2722,6 +2856,11 @@ private:
 		box(m_r.next, Hit::Next, px::Icon::Right);
 		box(m_r.save, Hit::Save, px::Icon::Save);
 		box(m_r.browse, Hit::Browse, px::Icon::Grid);
+		{ // INIT: a black square with a red I in it
+			const bool hot = m_hit == Hit::Init;
+			px::drawBox(g, m_r.init, kUnit, hot ? px::hover : px::black, px::white); // the same black box as its neighbours
+			px::drawFit(g, "I", m_r.init, kUnit, true, hot ? juce::Colour(0xffff4a3a) : juce::Colour(0xffe02a1e), true); // with a red I
+		}
 
 		px::drawBox(g, m_r.field, kUnit, m_hit == Hit::Field ? px::hover : px::black, px::white);
 		const auto name = m_proc.presetName();
@@ -2790,29 +2929,31 @@ private:
 				px::drawText(g, text, area.getX() - off, area.getCentreY() - 7, kUnit, true, px::white);
 				px::drawText(g, text, area.getX() - off + tw, area.getCentreY() - 7, kUnit, true, px::white);
 			}
+		} else if (m_hit == Hit::Init) {
+			px::drawFit(g, "INIT: DEFAULT 303 SOUND, ALL MODS OFF", m_r.status, kUnit, true, px::white);
 		} else if (m_thanksMs >= 0 && m_thanksMs < kThanksLength) {
-			// Arcade style: white pixel letters pop in one by one, then a pixel coin spins on each side.
+			// Arcade style: white pixel letters pop in one by one, then a twinkling pixel star on each side.
 			const juce::String text = "THANK YOU!";
 			const int typed = juce::jmin(text.length(), m_thanksMs / 80 + 1);
-			const int unit = 3;
+			const int unit = 2;
 			int x = m_r.status.getX() + 4;
 			const int baseY = m_r.status.getCentreY() - (7 * unit) / 2;
-			auto coin = [&](int cx, int frame) { // 4 frames of a spinning coin, 5 rows high
-				static const char *f[4][5] = {{".###.", "#####", "#####", "#####", ".###."},
-				                              {"..##.", ".###.", ".###.", ".###.", "..##."},
-				                              {"..#..", "..#..", "..#..", "..#..", "..#.."},
-				                              {".##..", ".###.", ".###.", ".###.", ".##.."}};
+			auto star = [&](int cx, int frame) { // 4 frames of a twinkling star, 5 rows high
+				static const char *f[4][5] = {{"..#..", ".###.", "#####", ".###.", "..#.."},
+				                              {"..#..", "..#..", "#####", "..#..", "..#.."},
+				                              {"#...#", ".#.#.", "..#..", ".#.#.", "#...#"},
+				                              {"..#..", "..#..", ".###.", "..#..", "..#.."}};
 				g.setColour(px::white);
 				for (int r = 0; r < 5; ++r)
 					for (int c = 0; c < 5; ++c)
 						if (f[frame][r][c] == '#')
-							g.fillRect(cx + c * unit, baseY + 2 + r * unit, unit, unit);
+							g.fillRect(cx + c * unit, baseY + r * unit, unit, unit);
 			};
 			const bool done = typed == text.length();
 			const int frame = (m_thanksMs / 110) % 4;
 			if (done)
-				coin(x, frame);
-			x += done ? 5 * unit + 8 : 0;
+				star(x, frame);
+			x += done ? 5 * unit + 6 : 0;
 			for (int i = 0; i < typed; ++i) {
 				const auto ch = text.substring(i, i + 1);
 				const int age = m_thanksMs - i * 80; // a letter drops in from above, then settles
@@ -2821,8 +2962,8 @@ private:
 				x += px::textWidth(ch, unit, true) + unit;
 			}
 			if (done)
-				coin(x + 8, (frame + 2) % 4);
-		} else if (m_flash.isNotEmpty()) {
+				star(x + 6, (frame + 2) % 4);
+			} else if (m_flash.isNotEmpty()) {
 			px::drawFit(g, m_flash, m_r.status, kUnit, false, m_flashBad ? px::warn : px::white);
 		} else if (!m_without.empty()) {
 			const auto &r = m_without.front();
@@ -2838,6 +2979,7 @@ private:
 		if (m_r.next.contains(p)) return Hit::Next;
 		if (m_r.save.contains(p)) return Hit::Save;
 		if (m_r.browse.contains(p)) return Hit::Browse;
+		if (m_r.init.contains(p)) return Hit::Init;
 		if (m_r.update.contains(p)) return Hit::Update;
 		if (m_r.menu.contains(p)) return Hit::Menu;
 		return Hit::None;
@@ -2916,6 +3058,8 @@ private:
 		                        false);
 	}
 
+	static constexpr int kMpe = 30; // MENU > MPE (a machine that plays MPE)
+
 	void showMainMenu()
 	{
 		namespace px = lemus::pixel;
@@ -2923,11 +3067,19 @@ private:
 		std::vector<PixelMenu::Item> items;
 		items.push_back({"STATE...", kState});
 		items.push_back({m_without.empty() ? juce::String("ROMS...") : "ADD " + m_without.front().what.toUpperCase() + "...", kRoms, hasRoms});
-		items.push_back({juce::String("SKINS: ") + px::kSkins[px::skinIndex()].name + "  >", kSkin});
+		items.push_back({juce::String("SKINS: ") + px::kSkins[px::skinIndex()].name + (px::flipped() ? " INV" : "") + "  >", kSkin});
+		if (auto *mpe = dynamic_cast<lemus::MpeClient *>(m_proc.machineProcessor()))
+			items.push_back({juce::String("MPE: ") + (mpe->mpeOn() ? "ON" : "OFF"), kMpe});
 		items.push_back({"ABOUT", kAbout});
 		openMenu(std::move(items), m_r.menu, true, [this](int id) {
 			switch (id) {
 			case kSkin: showSkinMenu(); break;
+			case kMpe:
+				if (auto *client = dynamic_cast<lemus::MpeClient *>(m_proc.machineProcessor())) {
+					client->setMpe(!client->mpeOn());
+					notice(client->mpeOn() ? "MPE ON: NOTES ON CHANNELS 2-16 BEND, SLIDE AND PRESS SEPARATELY" : "MPE OFF");
+				}
+				break;
 			case kState: showState(); break;
 			case kRoms: showRoms(); break;
 			case kAbout: showAbout(); break;
@@ -2941,9 +3093,17 @@ private:
 	{
 		namespace px = lemus::pixel;
 		std::vector<PixelMenu::Item> items;
+		items.push_back({"INVERT ALL SKINS", kSkinFlip, true, px::flipRef()});
 		for (int i = 0; i < px::kSkinCount; ++i)
 			items.push_back({px::kSkins[i].name, kSkinBase + i, true, i == px::skinIndex()});
 		openMenu(std::move(items), m_r.menu, true, [this](int id) {
+			if (id == kSkinFlip) {
+				px::setFlip(!px::flipRef());
+				if (auto *top = getTopLevelComponent())
+					top->repaint();
+				repaint();
+				return;
+			}
 			if (id < kSkinBase || id >= kSkinBase + px::kSkinCount)
 				return;
 			px::setSkin(id - kSkinBase);
@@ -3026,12 +3186,19 @@ void setFav(const juce::String &name, bool on) const
 		std::vector<PixelMenu::Item> items;
 		int id = 1;
 		for (auto *c : kCategories)
-			items.push_back({c, id++, true, current == c});
+			items.push_back({c, id++, true, catHas(current, c)});
 		items.push_back({{}, 0, false, false, true});
 		items.push_back({"NO LABEL", 99, true, current.isEmpty()});
 		openMenu(std::move(items), m_r.field, false, [this, name](int pick) {
-			setCategory(name, pick == 99 ? juce::String() : juce::String(kCategories[pick - 1]));
-			notice(pick == 99 ? "LABEL REMOVED" : juce::String("LABELLED ") + kCategories[pick - 1]);
+			if (pick == 99 || pick < 1 || pick > int(sizeof(kCategories) / sizeof(kCategories[0]))) {
+				if (pick == 99)
+					setCategory(name, {});
+				notice(pick == 99 ? "LABELS REMOVED" : "LABELS UNCHANGED");
+			} else {
+				const auto now = catToggle(readCategories()[name], kCategories[pick - 1]); // ticks add or remove: a preset can have several labels
+				setCategory(name, now);
+				notice(now.isEmpty() ? juce::String("LABELS REMOVED") : "LABELLED " + catShow(now));
+			}
 			showPresetPage(m_pageFilter);
 		});
 	}
@@ -3068,6 +3235,15 @@ m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::St
 				safe->notice("LABELLED " + name + " AS " + cat);
 			}
 		};
+		{
+			const auto subs = folderNames();
+			m_page->setFolders(subs, juce::jmax(0, subs.indexOf(m_proc.presetSubfolder()) + 1));
+			m_page->onDropFolder = [safe = juce::Component::SafePointer<Bar>(this), subs](const juce::String &name, int folder) {
+				if (safe != nullptr)
+					safe->copyPresetTo(name, folder <= 0 || folder > subs.size() ? juce::String() : subs[folder - 1]);
+			};
+		}
+		m_page->setSortLabel(m_pageSort);
 		m_pageNames = presetNames();
 		editor->addAndMakeVisible(*m_page);
 		m_page->setTopLeftPosition(juce::jmax(0, (editor->getWidth() - w) / 2), top);
@@ -3079,6 +3255,7 @@ m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::St
 				                        const int cmd = safe->m_page->chosen();
 				                        const int pick = safe->m_page->chosenPreset();
 				                        safe->m_pageFilter = safe->m_page->filter();
+				                        safe->m_pageSort = safe->m_page->sortLabel();
 				                        safe->m_page.reset();
 				                        safe->onPageResult(cmd, pick);
 			                        });
@@ -3090,6 +3267,14 @@ m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::St
 	{
 		if (cmd < 0)
 			return;
+		if (cmd >= PresetPage::kFolderBase && cmd < PresetPage::kLoadBase) { // a folder tab
+			const auto subs = folderNames();
+			const int i = cmd - PresetPage::kFolderBase;
+			m_proc.setPresetSubfolder(i <= 0 || i > subs.size() ? juce::String() : subs[i - 1]);
+			m_pageFilter = {};
+			showPresetPage();
+			return;
+		}
 		if (cmd >= PresetPage::kDeleteBase) { // the X on a row
 			const int i = cmd - PresetPage::kDeleteBase;
 			if (i < m_pageNames.size())
@@ -3112,13 +3297,15 @@ m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::St
 		case PresetPage::kDelete: askDelete(); break;
 		case PresetPage::kImport: askImport(); break;
 		case PresetPage::kFolder: showFolder(); break;
+		case PresetPage::kNewFolder: askNewFolder(); break;
+		case PresetPage::kMove: askMove(); break;
 		case PresetPage::kRandom: { // a random preset from what the page is showing (the label or FAVES chosen, else all)
 			const auto cats = readCategories();
 			const auto favs = readFavs();
 			juce::StringArray pool;
 			for (const auto &n : m_pageNames) {
 				const auto c = cats.find(n);
-				const bool ok = m_pageFilter.isEmpty() || (m_pageFilter == kFavFilter ? favs.contains(n) : (c != cats.end() && c->second == m_pageFilter));
+				const bool ok = m_pageFilter.isEmpty() || (m_pageFilter == kFavFilter ? favs.contains(n) : (c != cats.end() && catHas(c->second, m_pageFilter)));
 				if (ok && n != m_proc.presetName())
 					pool.add(n);
 			}
@@ -3151,6 +3338,7 @@ m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::St
 		items.push_back({{}, 0, false, false, true});
 		items.push_back({"IMPORT FILE...", kImport});
 		items.push_back({"SHOW PRESET FOLDER", kFolder});
+		items.push_back({"NEW FOLDER...", kNewFolder});
 		openMenu(std::move(items), m_r.field, false, [this, names](int id) {
 			if (id >= kPresetBase) {
 				if (id - kPresetBase < names.size())
@@ -3164,6 +3352,7 @@ m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::St
 			case kDelete: askDelete(); break;
 			case kImport: askImport(); break;
 			case kFolder: showFolder(); break;
+			case kNewFolder: askNewFolder(); break;
 			default: break;
 			}
 		});
@@ -3173,7 +3362,8 @@ m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::St
 	// A preset file is the same bytes the State pop-up's "Save to file" writes and a DAW project
 	// keeps: every control, and the 303's whole pattern memory with the sequencer. ----
 
-	juce::File presetFolder() const
+	// The machine's own preset folder: where the main list lives and the sub-folders hang from.
+	juce::File presetRoot() const
 	{
 		return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
 #if JUCE_MAC
@@ -3182,6 +3372,124 @@ m_page->onDrop = [safe = juce::Component::SafePointer<Bar>(this)](const juce::St
 		    .getChildFile("Lemus")
 		    .getChildFile("Presets")
 		    .getChildFile(m_info.id);
+	}
+
+	// The folder the preset bar is working in: the root, or the sub-folder picked on the preset page.
+	juce::File presetFolder() const
+	{
+		const auto sub = m_proc.presetSubfolder();
+		if (sub.isNotEmpty()) {
+			const auto f = presetRoot().getChildFile(sub);
+			if (f.isDirectory())
+				return f;
+		}
+		return presetRoot();
+	}
+
+	juce::StringArray folderNames() const
+	{
+		juce::StringArray names;
+		for (const auto &f : presetRoot().findChildFiles(juce::File::findDirectories, false))
+			names.add(f.getFileName());
+		names.sortNatural();
+		return names;
+	}
+
+	void askNewFolder()
+	{
+		promptName("New folder", {}, [this](const juce::String &name) {
+			const auto dir = presetRoot().getChildFile(name);
+			if (!dir.isDirectory() && dir.createDirectory().failed()) {
+				notice("COULDN'T MAKE THE FOLDER", true);
+				return;
+			}
+			m_proc.setPresetSubfolder(name);
+			m_pageFilter = {};
+			notice("FOLDER " + name.toUpperCase() + " IS READY");
+			showPresetPage();
+		});
+	}
+
+	// MOVE: the current preset (and its label) goes into another folder, which then becomes the active one.
+	void askMove()
+	{
+		const auto name = m_proc.presetName();
+		if (name.isEmpty()) {
+			notice("SAVE OR LOAD A PRESET FIRST", true);
+			return;
+		}
+		const auto here = m_proc.presetSubfolder();
+		const auto subs = folderNames();
+		juce::PopupMenu menu;
+		menu.addSectionHeader("MOVE " + name.toUpperCase() + " TO");
+		if (here.isNotEmpty())
+			menu.addItem(1, "MAIN");
+		for (int i = 0; i < subs.size(); ++i)
+			if (subs[i] != here)
+				menu.addItem(2 + i, subs[i].toUpperCase());
+		menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this), [safe = juce::Component::SafePointer<Bar>(this), name, subs](int pick) {
+			if (safe == nullptr)
+				return;
+			if (pick == 0) {
+				safe->showPresetPage(safe->m_pageFilter);
+				return;
+			}
+			safe->moveCurrentTo(name, pick == 1 ? juce::String() : subs[pick - 2]);
+		});
+	}
+
+	// A preset dragged onto a folder tab: a copy goes into that folder (with its label), so nothing is lost from the list it came from.
+	// The page stays open on the folder it was showing.
+	void copyPresetTo(const juce::String &name, const juce::String &target)
+	{
+		const auto from = presetFolder().getChildFile(name + kPresetExt);
+		const auto destDir = target.isEmpty() ? presetRoot() : presetRoot().getChildFile(target);
+		const auto dest = destDir.getChildFile(name + kPresetExt);
+		const auto where = target.isEmpty() ? juce::String("MAIN") : target.toUpperCase();
+		if (!from.existsAsFile()) {
+			notice("COULDN'T FIND " + name.toUpperCase(), true);
+		} else if (dest.existsAsFile()) {
+			notice(name.toUpperCase() + " IS ALREADY IN " + where, true);
+		} else if (destDir.createDirectory().failed() || !from.copyFileTo(dest)) {
+			notice("COULDN'T COPY IT", true);
+		} else {
+			const auto cat = readCategories()[name];
+			if (cat.isNotEmpty()) { // the label goes along: it lives in the target folder's categories.txt
+				const auto here = m_proc.presetSubfolder();
+				m_proc.setPresetSubfolder(target);
+				setCategory(name, cat);
+				m_proc.setPresetSubfolder(here);
+			}
+			notice("COPIED " + name.toUpperCase() + " TO " + where);
+		}
+		showPresetPage(m_pageFilter);
+	}
+
+	void moveCurrentTo(const juce::String &name, const juce::String &target)
+	{
+		const auto from = presetFolder().getChildFile(name + kPresetExt);
+		const auto destDir = target.isEmpty() ? presetRoot() : presetRoot().getChildFile(target);
+		auto dest = destDir.getChildFile(name + kPresetExt);
+		if (!from.existsAsFile()) {
+			notice("SAVE THE PRESET FIRST", true);
+			return;
+		}
+		if (dest.existsAsFile()) {
+			notice(name.toUpperCase() + " IS ALREADY IN THAT FOLDER", true);
+			return;
+		}
+		const auto cat = readCategories()[name];
+		if (destDir.createDirectory().failed() || !from.moveFileTo(dest)) {
+			notice("COULDN'T MOVE IT", true);
+			return;
+		}
+		setCategory(name, {});
+		m_proc.setPresetSubfolder(target);
+		if (cat.isNotEmpty())
+			setCategory(name, cat); // the label goes along (it now lives in the new folder's categories.txt)
+		m_pageFilter = {};
+		notice("MOVED " + name.toUpperCase() + " TO " + (target.isEmpty() ? juce::String("MAIN") : target.toUpperCase()));
+		showPresetPage();
 	}
 
 	juce::StringArray presetNames() const
@@ -3277,11 +3585,34 @@ loadPreset(names[i]);
 			});
 	}
 
+	// INIT: every knob and switch of the sound goes back to its factory value, the settings the 303 originally had, with every DNA mod off.
+	// The clock, the volume, the sequencer mode and track, the random buttons, SMOOTH, the hardware calibration (TRIM) and the patterns are left alone, and the preset name is cleared so that the next
+	// SAVE can never overwrite the preset that was loaded.
+	void askInit()
+	{
+		confirm("Initialize the sound?", "Every knob and switch goes back to the original TB-303 settings, with all the DNA mods off. Your patterns are not touched. The current sound is lost unless you saved it.", "Init", [safe = juce::Component::SafePointer<Bar>(this)] {
+			if (safe == nullptr)
+				return;
+			if (auto *mp = safe->m_proc.machineProcessor()) {
+				static const juce::StringArray keep{"tempo", "sync", "volume", "genrandom", "genwild", "gensafe", "patchrandom", "selectrandom", "smooth", "mode", "track", "tm1", "tm2", "tm3", "tm4", "tm5", "tm6", "fullcutoff"};
+				for (auto *prm : mp->getParameters())
+					if (auto *pid = dynamic_cast<juce::AudioProcessorParameterWithID *>(prm))
+						if (!keep.contains(pid->paramID))
+							pid->setValueNotifyingHost(pid->getDefaultValue());
+			}
+			safe->m_proc.setPresetName({});
+			safe->notice("SOUND INITIALIZED");
+			safe->repaint();
+		});
+	}
+
 	void quickSave()
 	{
 		const auto name = m_proc.presetName();
 		if (name.isEmpty())
 			askSaveAs();
+		else if (presetFolder().getChildFile(name + kPresetExt).existsAsFile()) // a stray click must not overwrite a patch
+			confirm("Are you sure?", "Save over \"" + name + "\"? The saved preset will be replaced by the sound and patterns as they are now.", "Save", [this, name] { savePreset(name); });
 		else
 			savePreset(name);
 	}
@@ -3292,22 +3623,27 @@ loadPreset(names[i]);
 		const auto current = m_proc.presetName();
 		PixelDialog::Options o;
 		o.title = "Save preset as";
-		o.message = "Name it, then pick what kind of sound it is.";
+		o.message = "Name it, then pick what kind of sound it is (one label or several).";
 		o.okLabel = "SAVE";
 		o.name = current;
 		o.withName = o.withCats = true;
+		o.folders = folderNames(); // the user's own folders are places to save into
+		o.withFolders = !o.folders.isEmpty();
+		o.folder = m_proc.presetSubfolder();
 		if (current.isNotEmpty()) {
 			const auto cats = readCategories();
 			const auto it = cats.find(current);
 			if (it != cats.end())
 				o.cat = it->second;
 		}
-		showDialog(o, [this, current](const juce::String &rawName, const juce::String &cat) {
+		showDialog(o, [this, current, wasFolders = o.withFolders](const juce::String &rawName, const juce::String &cat) {
 			const auto name = cleanName(rawName);
 			if (name.isEmpty()) {
 				notice("THAT NAME HAS NO LETTERS OR DIGITS", true);
 				return;
 			}
+			if (wasFolders && m_dialogFolder != m_proc.presetSubfolder())
+				m_proc.setPresetSubfolder(m_dialogFolder); // saves (and labels) go to the folder picked
 			auto finish = [this, name, cat] {
 				if (cat.isNotEmpty())
 					setCategory(name, cat);
@@ -3436,6 +3772,7 @@ loadPreset(names[i]);
 					                          return;
 				                          const bool ok = safe->m_dialog->accepted();
 				                          const auto name = safe->m_dialog->name(), cat = safe->m_dialog->cat();
+				                          safe->m_dialogFolder = safe->m_dialog->folder();
 				                          safe->m_dialog.reset();
 				                          if (ok)
 					                          done(name, cat);
@@ -3522,6 +3859,8 @@ loadPreset(names[i]);
 	std::unique_ptr<PresetPage> m_page;
 	std::unique_ptr<PixelDialog> m_dialog;
 	juce::String m_pageFilter;
+	bool m_pageSort = false; // BY LABEL / A-Z survives the page reopening after each preset click
+	juce::String m_dialogFolder; // the folder picked in the last Save As window
 	juce::StringArray m_pageNames;
 	std::unique_ptr<juce::FileChooser> m_chooser;
 	juce::SharedResourcePointer<LemusLook> m_look;

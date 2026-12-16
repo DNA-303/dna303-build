@@ -26,9 +26,10 @@ class TB303ModsPanel;
 class HardwareView : public juce::Component, private juce::Timer {
 public:
 	// The key list (?) shown or not: the editor's --keys snapshot.
-	void showKeys(bool on)
+	void showKeys(bool on, int page = 0)
 	{
 		m_showHelp = on;
+		m_helpPage = page;
 		repaint();
 	}
 	static constexpr float kPxPerMm = 4.0f;
@@ -37,13 +38,14 @@ public:
 	static constexpr int kWidth = 1200, kHeight = kPanelHeight + kBarHeight;
 	// The MODS surface is a drawer below the bar, not a pop-up over the panel: opening it grows
 	// the editor window and leaves the whole front panel visible.
-	static constexpr int kDrawerHeight = 552;
+	static constexpr int kDrawerHeight = 472;
 
 	explicit HardwareView(TB303Processor &);
 
 	int desiredHeight() const { return kHeight + (m_modsOpen ? kDrawerHeight : 0); }
 	bool modsOpen() const { return m_modsOpen; }
 	void setModsOpen(bool open);
+	void setModsPage(int page);
 	// Called by the editor after the drawer opens or closes, so the window can take its new height.
 	std::function<void()> onModsToggled;
 	~HardwareView() override;
@@ -73,6 +75,7 @@ private:
 		int element;
 		const char *param;
 	};
+	static bool isBarKnob(const Knob &k); // the SPREAD knobs, which sit in the bar
 	struct Switch {
 		int element;
 		const char *param;
@@ -87,7 +90,7 @@ private:
 		tb303::Machine::Led led;
 	};
 	// TrimRow and TrimSlider: index 0-5 a trimmer's control, kPart the part's (PARTS, under them).
-    enum class HitKind { None, PatchRandom, BarPatch, BarMidi, VoiceCount, TimeDiv, Random, RandomWild, RandomSafe, ControlText, Knob, Switch, Key, Waveform, VelocityDestination, FilterMode, FilterSlope, SubOctave, SubSync, Quality, Drone, FilterType, Voices, AttackDest, SweepSpeed, AccentSweepMode, ResonanceRange, LfoDestination, Lfo2Destination, Lfo2Wave, Lfo2Mode, LfoWave, LfoMode, Trimmer, TrimRow, TrimSlider, BarSync, BarService, BarMods, BarHelp };
+    enum class HitKind { None, PatchRandom, BarPatch, BarSelect, BarMidi, VoiceCount, TimeDiv, DriveSwitch, BarUnison, BarSmooth, Random, RandomWild, RandomSafe, ControlText, Knob, Switch, Key, Waveform, VelocityDestination, FilterMode, FilterSlope, SubOctave, SubSync, Quality, Drone, Sid, UserWave, FilterType, Voices, AttackDest, SweepSpeed, AccentSweepMode, ResonanceRange, LfoDestination, Lfo2Destination, Lfo2Wave, Lfo2Mode, LfoWave, LfoMode, Trimmer, TrimRow, TrimSlider, BarSync, BarService, BarMods, BarHelp };
 	// The bar's items, left to right.
 	enum class BarItem { Sync, Service, Mods, Help };
 	juce::Rectangle<float> barRect(BarItem) const;
@@ -107,7 +110,8 @@ private:
 	void drawKnob(juce::Graphics &, const Knob &, float value01, bool hover);
 	void drawSwitch(juce::Graphics &, const Switch &, int position, bool hover);
 	void drawKey(juce::Graphics &, const Key &, bool down);
-	void drawLed(juce::Graphics &, const Led &, float level);
+	bool ledOnSharpBand(juce::Point<float> c) const;
+    void drawLed(juce::Graphics &, const Led &, float level);
 	void drawWaveformSwitch(juce::Graphics &, int position);
     void drawVelocityDestinationSwitch(juce::Graphics &, int position);
     void drawFilterModeSwitch(juce::Graphics &, int position);
@@ -122,26 +126,36 @@ private:
 	void drawLfoWaveSwitch(juce::Graphics &, int position);
 	void drawLfoModeSwitch(juce::Graphics &, int position);
     void drawSubOctaveSwitch(juce::Graphics &, int position);
-    void drawSubSyncSwitch(juce::Graphics &, bool enabled);
+    void drawSubSyncSwitch(juce::Graphics &, int position); // 0 OFF, 1 SOFT, 2 HARD
     void drawQualitySwitch(juce::Graphics &, int position);
     void drawDroneSwitch(juce::Graphics &, bool on);
+    void drawSidSwitch(juce::Graphics &, bool on);
+    void drawUserWaveSwitch(juce::Graphics &, bool on);
+    void drawCritter(juce::Graphics &);
     void drawFilterTypeSwitch(juce::Graphics &, int position);
     void drawVoicesSwitch(juce::Graphics &, bool poly);
     void drawVoiceCountSwitch(juce::Graphics &, int count, bool poly);
     void drawTimeDivSwitch(juce::Graphics &, int position);
+    void drawDriveSwitch(juce::Graphics &, bool post);
+    int filterModePosition() const;
     void drawPatternGlow(juce::Graphics &);
     void drawAttackDestSwitch(juce::Graphics &, int position);
     void drawQualityTip(juce::Graphics &);
 	void drawBar(juce::Graphics &);
 	void drawBarScope(juce::Graphics &, int x);
 	int scopeBarX() const;
-	juce::Rectangle<int> midiPillRect() const;  // EXPORT MIDI, left of RANDOM PATCH
+	juce::Rectangle<int> smoothPillRect() const; // the blue SMOOTH pill, right of MODS (where the status text starts)
+	juce::Rectangle<int> unisonPillRect() const; // the orange UNISON pill, left of EXPORT MIDI
+	juce::Rectangle<int> midiPillRect() const;  // EXPORT MIDI, left of RANDOM SELECT
+	juce::Rectangle<int> selectPillRect() const; // the red RANDOM SELECT pill, left of RANDOM PATCH
 	std::unique_ptr<juce::FileChooser> m_midiChooser;
 	void exportMidi();
 	juce::Rectangle<int> patchPillRect() const; // the RANDOM PATCH pill, left of the scope
 	static constexpr int kScopeW = 76, kScopeH = 26;
 	void drawHelp(juce::Graphics &);
+	void releaseTextFocus();
 	void drawTooltip(juce::Graphics &);
+	void drawKeyGaps(juce::Graphics &g, float phys);
 
 	// Service (HardwareService.cpp). Positions there are view px, from board mm.
 public:
@@ -198,10 +212,13 @@ private:
 	juce::Image m_static;
 	juce::Image m_dnaLogo, m_badge, m_dna303; // the baked-in logo and badge, ready to draw
 	float m_staticScale = 0;
+	int m_skinSeen = -1; // the skin the panel colours were last set up for
 	juce::Image m_swLayer; // the slide switches, drawn once and reused until one moves
 	juce::String m_swKey;
 	float m_swScale = 0;
 	uint32_t m_resizedAt = 0;
+	bool m_staticDraft = false; // the static layer on screen is the quick 1x draft
+	uint32_t m_draftAt = 0;
 	// Whether a cached image drawn at scale `drawnAt` is to be redrawn for `phys` now.
 	bool redrawCache(const juce::Image &image, float drawnAt, float phys) const;
 
@@ -215,15 +232,17 @@ private:
 	std::unique_ptr<TB303ModsPanel> m_modsPanel;
 	bool m_modsOpen = false;
 	bool m_showHelp = false;
+	int m_helpPage = 0; // 0 = keys and mouse, 1 = what is new in this build
 	// The "controlled by" line under the tagline: click it, type, Enter.
 	bool m_ctlEditing = false;
+	bool m_ctlFresh = false; // the line was just reopened: the old name is selected, so the first letter replaces it
 	float m_patGlow[4] = {0, 0, 0, 0}; // RANDOM / WILD / SAFE glow, up while pressed, fading after
 	juce::Image m_ctlGlowImg;
 	juce::String m_ctlGlowKey;
 	juce::String m_ctlBuffer;
 	void drawControlText(juce::Graphics &);
 	void commitControlText();
-	static constexpr float kCtlX0 = 173.5f, kCtlX1 = 254.5f, kCtlEndX = 236.4f, kCtlRuleCentreX = 208.1f, kCtlY0 = 52.2f, kCtlY1 = 58.6f; // in mm
+	static constexpr float kCtlX0 = 173.5f, kCtlX1 = 254.5f, kCtlEndX = 236.4f, kCtlRuleCentreX = 208.1f, kCtlRuleX0 = 179.8f, kCtlRuleX1 = 236.4f, kCtlY0 = 52.2f, kCtlY1 = 58.6f; // in mm
 	juce::String m_randomMsg; // what RANDOM did, shown in the bottom bar for a few seconds
 	juce::uint32 m_randomUntil = 0;
 	static constexpr float kRandomX = 8.6f, kRandomY = 61.8f; // the RANDOM button, in mm

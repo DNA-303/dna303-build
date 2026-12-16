@@ -15,7 +15,8 @@ TB303Editor::TB303Editor(TB303Processor &p) : AudioProcessorEditor(&p), m_proc(p
 	setResizeLimits(w / 2, HardwareView::kHeight / 2, w * 2, (HardwareView::kHeight + HardwareView::kDrawerHeight) * 2);
 	getConstrainer()->setFixedAspectRatio(double(w) / h);
 	setSize(juce::roundToInt(w * scale), juce::roundToInt(h * scale));
-	m_view.grabKeyboardFocus();
+	if (juce::JUCEApplicationBase::isStandaloneApp())
+		m_view.grabKeyboardFocus(); // in a DAW the computer keys stay the DAW's
 	if (p.wrapperType == juce::AudioProcessor::wrapperType_Standalone)
 		runSnapshotIfAsked();
 }

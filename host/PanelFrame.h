@@ -405,26 +405,33 @@ inline void drawHelp(juce::Graphics &g, juce::Rectangle<float> over, const juce:
 }
 
 // A tooltip: `text` centred under (or, for the bar, over) `at`, kept inside `within`.
-inline void drawTooltip(juce::Graphics &g, const juce::String &text, juce::Point<float> at, juce::Rectangle<float> within, const Mono &mono)
+// `scale` makes the print and the box bigger (1 = the usual size); it is cut back if the line would not fit the window.
+inline void drawTooltip(juce::Graphics &g, const juce::String &text, juce::Point<float> at, juce::Rectangle<float> within, const Mono &mono, float scale = 1.0f)
 {
 	if (text.isEmpty())
 		return;
-	const auto font = mono(12.0f, 1);
+	{
+		juce::GlyphArrangement base;
+		base.addLineOfText(mono(12.0f, 1), text, 0, 0);
+		const float fit = (within.getWidth() - 8.0f - 16.0f) / juce::jmax(1.0f, base.getBoundingBox(0, -1, true).getWidth());
+		scale = juce::jlimit(1.0f, juce::jmax(1.0f, scale), fit < 1.0f ? 1.0f : fit);
+	}
+	const auto font = mono(12.0f * scale, 1);
 	g.setFont(font);
 	juce::GlyphArrangement ga;
 	ga.addLineOfText(font, text, 0, 0);
-	const float w = ga.getBoundingBox(0, -1, true).getWidth() + 16;
-	const auto box = juce::Rectangle<float>(at.x - w / 2, at.y, w, 22).constrainedWithin(within.reduced(4));
+	const float w = ga.getBoundingBox(0, -1, true).getWidth() + 16 * scale;
+	const auto box = juce::Rectangle<float>(at.x - w / 2, at.y, w, 22 * scale).constrainedWithin(within.reduced(4));
 	g.setColour(col::tip);
 	g.fillRoundedRectangle(box, 5);
 	g.setColour(col::inkOn);
 	g.drawText(text, box, juce::Justification::centred);
 }
 // A bar pill's tooltip, above it.
-inline void drawBarTip(juce::Graphics &g, const Bar &bar, int item, juce::Rectangle<float> within, const Mono &mono)
+inline void drawBarTip(juce::Graphics &g, const Bar &bar, int item, juce::Rectangle<float> within, const Mono &mono, float scale = 1.0f)
 {
 	const auto r = bar[item];
-	drawTooltip(g, bar.tip(item), {r.getCentreX(), r.getY() - 30}, within, mono);
+	drawTooltip(g, bar.tip(item), {r.getCentreX(), r.getY() - 30 - 8 * (scale - 1.0f)}, within, mono, scale);
 }
 
 } // namespace lemus::panel

@@ -14,6 +14,26 @@ namespace lemus {
 
 enum class Kind { Instrument, Effect };
 
+// A machine that can ask its host to load a random preset (the 303's RANDOM SELECT button and host
+// parameter). The host sets pickRandomPreset after loading the machine; it runs on the message thread and
+// returns what to show ("" for nothing).
+class PresetPickerClient {
+public:
+	virtual ~PresetPickerClient() = default;
+	std::function<juce::String(bool)> pickRandomPreset; // (quiet: the panel button asked: keep the host from seeing every knob move)
+	// Runs `fn` (message thread) without the host being told of each parameter it moves, then tells the host the new values a few
+	// seconds on: the panel's RANDOM PATCH button, so a host's configure / MIDI-map mode sees only the button's own parameter.
+	std::function<void(const std::function<void()> &)> runQuietly;
+};
+
+// A machine that can play MPE (MIDI Polyphonic Expression): the host's menu shows an MPE item for it.
+class MpeClient {
+public:
+	virtual ~MpeClient() = default;
+	virtual bool mpeOn() const = 0;
+	virtual void setMpe(bool on) = 0;
+};
+
 struct MachineInfo {
 	juce::String id;          // stable: saved in sessions, never renamed
 	juce::String name;        // the original device, e.g. "Roland TB-303"

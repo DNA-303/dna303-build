@@ -76,10 +76,11 @@ inline void gelDisc(juce::Graphics &g, float cx, float cy, float rad, juce::Colo
 	g.fillEllipse(cx + rad * 0.30f, cy + rad * 0.45f, rad * 0.16f, rad * 0.16f);
 }
 
-// A white button with a soft glitter finish. Pseudo-random, but the same every time it is drawn.
+// A baby-blue button with a soft glitter finish. Pseudo-random, but the same every time it is drawn.
 inline void glitterCap(juce::Graphics &g, juce::Rectangle<float> r, float corner, float unit, bool down)
 {
-	juce::ColourGradient body(juce::Colour(0xfffefeff), r.getX(), r.getY(), juce::Colour(0xffe6ebf6), r.getX(), r.getBottom(), false);
+	// blue caps (a little deeper than the knobs and the gel plate under them) with a soft glitter
+	juce::ColourGradient body(juce::Colour(0xff8fc5ee), r.getX(), r.getY(), juce::Colour(0xff5e9ed6), r.getX(), r.getBottom(), false); // a little darker blue than the knobs (0xff9fd2f3)
 	g.setGradientFill(body);
 	g.fillRoundedRectangle(r, corner);
 	juce::Graphics::ScopedSaveState s(g);
@@ -88,7 +89,7 @@ inline void glitterCap(juce::Graphics &g, juce::Rectangle<float> r, float corner
 	g.reduceClipRegion(clip);
 	unsigned seed = unsigned(std::fabs(r.getX() * 131.0f + r.getY() * 71.0f) * 100.0f) + 12345u;
 	auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return float((seed >> 8) & 0xffff) / 65535.0f; };
-	static const juce::uint32 tints[] = {0xffffffff, 0xfff6c6e6, 0xffbfe3ff, 0xffd8c8ff, 0xffbff2ea, 0xfffff2c0};
+	static const juce::uint32 tints[] = {0xffffffff, 0xfff6c6e6, 0xffd9f0ff, 0xffd8c8ff, 0xffbff2ea, 0xffcfe9ff};
 	const int n = juce::jmax(8, int(r.getWidth() * r.getHeight() / (unit * unit * 5.0f)));
 	for (int i = 0; i < n; ++i) {
 		const float x = r.getX() + rnd() * r.getWidth(), y = r.getY() + rnd() * r.getHeight();

@@ -11,11 +11,17 @@
 #include "DrawerWave.h"
 #include "Dna303Mark.h"
 #include "GelArt.h"
+#include "WaldoArt.h"
+#include "GhibliArt.h"
+#include "CritterArt.h"
+#include "RealArt.h"
+#include "RealKnobs.h"
 #include "DnaLogo.h"
 
 #include <cmath>
 #include <functional>
 #include <map>
+#include <tuple>
 #include <string_view>
 #include <utility>
 
@@ -25,6 +31,7 @@ using namespace panel;
 namespace {
 constexpr float kPi = juce::MathConstants<float>::pi;
 const lemus::panel::Mono kMono = [](float size, int weight) { return fonts::mono(size, fonts::Weight(weight)); };
+constexpr float kTipScale = 1.2f; // hover hints are drawn 20% bigger
 
 juce::Colour col(uint32_t argb) { return juce::Colour(argb); }
 
@@ -66,8 +73,18 @@ juce::Font legendFont(PFont f, float capH)
 // A very faint glossy edge on a dark knob: one thin light arc just inside the rim, like the small
 // highlight on the keys. It sits upper-right at rest and slides round, and brightens a little, as the
 // knob is turned.
+// SUB FINE with shift held moves in whole semitones. The knob spans +-1 semitone normally (so OFF it has the
+// three stops -1, 0, +1) and +-18 semitones (36 steps) while SUB SYNC is on.
+static float subFineSemitone(float v, bool synced)
+{
+	const float span = synced ? 36.0f : 2.0f;
+	return juce::jlimit(0.0f, 1.0f, std::round((v - 0.5f) * span) / span + 0.5f);
+}
+
 static void drawKnobGloss(juce::Graphics &g, float cx, float cy, float r, float angle, float v, float width)
 {
+	if (lemus::pixel::flipped())
+		return; // INVERT ALL SKINS: no highlights on the knobs
 	const float centre = juce::degreesToRadians(52.0f) + angle * 0.45f;
 	const float span = juce::degreesToRadians(34.0f);
 	juce::Path arc;
@@ -79,15 +96,19 @@ static void drawKnobGloss(juce::Graphics &g, float cx, float cy, float r, float 
 
 // The same picture with its colours inverted (alpha kept), for the inverted skin: white-on-clear
 // artwork becomes black, the orange alien badge blue. Cached per source picture; UI thread only.
-const juce::Image &skinned(const juce::Image &src)
+const juce::Image &skinned(const juce::Image &src, bool badge = false)
 {
-	if (!skin::inverted || !src.isValid())
+	if (!src.isValid() || (!skin::inverted && !badge)) // the badge is recoloured in the other skins
+		return src;
+	if (badge && (lemus::pixel::skinIndex() == 0 || lemus::pixel::skinIndex() == 10)) // DNA BLACK and DNA REAL keep the badge's own orange
 		return src;
 	// Light skin: colours inverted (alpha kept). Dark skins: only the orange (the alien badge) is
 	// re-coloured to the skin's accent, keeping its lightness: the complement of the accent (opposite on the colour wheel), so the badge
 	// and the knob dots pair up.
-	static std::map<std::pair<const void *, uint32_t>, juce::Image> cache;
-	const auto key = std::make_pair(static_cast<const void *>(src.getPixelData().get()), skin::kOrange);
+	// The key holds everything the result depends on (the accent, light or dark artwork, the MC-202 hue rule): with the accent alone, going
+	// from an inverted skin back to one with the same accent handed back the stale, inverted copy (the logo stayed the wrong colour).
+	static std::map<std::tuple<const void *, uint32_t, int>, juce::Image> cache;
+	const auto key = std::make_tuple(static_cast<const void *>(src.getPixelData().get()), uint32_t(skin::kOrange), (skin::invertArt ? 1 : 0) | (skin::mc202 ? 2 : 0) | (badge ? 4 : 0) | (skin::inverted ? 8 : 0));
 	auto it = cache.find(key);
 	if (it != cache.end() && it->second.getWidth() == src.getWidth() && it->second.getHeight() == src.getHeight())
 		return it->second;
@@ -95,19 +116,43 @@ const juce::Image &skinned(const juce::Image &src)
 	const juce::Colour accent(skin::kOrange);
 	float ah, as, ab;
 	accent.getHSB(ah, as, ab);
-	ah = std::fmod(ah + 0.5f, 1.0f);
-	if (skin::japanese) // NIHON: a green badge against the vermilion dots
-		ah = 0.36f;
+	if (!skin::mc202) // MC-202: a cool accent, so the badge takes the accent's own hue
+		ah = std::fmod(ah + 0.5f, 1.0f);
+	const bool cotton = lemus::pixel::skinIndex() == 6; // COTTON CANDY: the alien's background is a dark blue
+	if (cotton)
+		ah = 0.63f;
 	juce::Image::BitmapData bd(out, juce::Image::BitmapData::readWrite);
 	for (int y = 0; y < bd.height; ++y)
 		for (int x = 0; x < bd.width; ++x) {
 			const auto c = bd.getPixelColour(x, y); // un-premultiplied
-			if (skin::invertArt) {
+			const bool orangeArt = c.getSaturation() > 0.45f && c.getHue() > 0.03f && c.getHue() < 0.13f;
+			if (orangeArt) { // the badge: always the colour-wheel complement of the knob dots
+				bd.setPixelColour(x, y, juce::Colour::fromHSV(ah, juce::jmax(as, 0.6f), c.getBrightness() * juce::jmax(ab, 0.9f) * (cotton ? 0.55f : 1.0f), c.getFloatAlpha()));
+			} else if (skin::invertArt) {
 				bd.setPixelColour(x, y, juce::Colour(juce::uint8(255 - c.getRed()), juce::uint8(255 - c.getGreen()),
 				                                     juce::uint8(255 - c.getBlue()), c.getAlpha()));
-			} else if (c.getSaturation() > 0.45f && c.getHue() > 0.03f && c.getHue() < 0.13f) {
-				bd.setPixelColour(x, y, juce::Colour::fromHSV(ah, juce::jmax(as, 0.6f), c.getBrightness() * juce::jmax(ab, 0.9f), c.getFloatAlpha()));
 			}
+		}
+	return cache[key] = out;
+}
+
+// COTTON CANDY: a copy of a white-on-clear picture painted pink (alpha kept, the picture's own lightness kept). Cached per source picture.
+const juce::Image &pinkTinted(const juce::Image &src)
+{
+	if (!src.isValid())
+		return src;
+	static std::map<const void *, juce::Image> cache;
+	const void *key = src.getPixelData().get();
+	auto it = cache.find(key);
+	if (it != cache.end() && it->second.getWidth() == src.getWidth() && it->second.getHeight() == src.getHeight())
+		return it->second;
+	juce::Image out = src.convertedToFormat(juce::Image::ARGB).createCopy();
+	juce::Image::BitmapData bd(out, juce::Image::BitmapData::readWrite);
+	for (int y = 0; y < bd.height; ++y)
+		for (int x = 0; x < bd.width; ++x) {
+			const auto c = bd.getPixelColour(x, y);
+			const float l = c.getPerceivedBrightness();
+			bd.setPixelColour(x, y, juce::Colour::fromFloatRGBA(juce::jlimit(0.0f, 1.0f, 0.55f + 0.45f * l), 0.30f + 0.55f * l * l, 0.55f + 0.30f * l, c.getFloatAlpha()));
 		}
 	return cache[key] = out;
 }
@@ -216,12 +261,49 @@ float slideDetentCentre(const juce::Rectangle<float> &slot, int index, int count
 	return slot.getX() + kSlideInset + 0.5f * kSlideHandleW + travel * t;
 }
 
+// The logo as it is, seen through a fine grid of small square dots, as on a Roland SH-101's name plate: each cell of the grid is lit
+// (a small rounded square) where the artwork covers it, in proportion to how much, and dark where it does not.
+void drawDotGridLogo(juce::Graphics &g, const juce::Image &img, const juce::Rectangle<float> &box, float cell, float fromX)
+{
+	if (!img.isValid())
+		return;
+	const juce::Image::BitmapData bd(img, juce::Image::BitmapData::readOnly);
+	const float pxPerMm = float(img.getWidth()) / box.getWidth();
+	const int nx = juce::jmax(1, int(box.getWidth() / cell)), ny = juce::jmax(1, int(box.getHeight() / cell));
+	const float dot = cell * 0.84f, pad = 0.5f * (cell - dot);
+	for (int j = 0; j < ny; ++j)
+		for (int i = 0; i < nx; ++i) {
+			if (box.getX() + float(i) * cell < fromX)
+				continue; // the part to the left stays as drawn
+			const int xa = juce::jlimit(0, bd.width - 1, int(float(i) * cell * pxPerMm)), xb = juce::jlimit(xa + 1, bd.width, int(float(i + 1) * cell * pxPerMm));
+			const int ya = juce::jlimit(0, bd.height - 1, int(float(j) * cell * pxPerMm)), yb = juce::jlimit(ya + 1, bd.height, int(float(j + 1) * cell * pxPerMm));
+			float sum = 0.0f;
+			for (int y = ya; y < yb; ++y)
+				for (int x = xa; x < xb; ++x)
+					sum += bd.getPixelColour(x, y).getFloatAlpha();
+			const float cov = sum / float((xb - xa) * (yb - ya));
+			if (cov < 0.2f)
+				continue; // a crisp grid: a cell is either lit or dark
+			g.setColour(juce::Colour(skin::kText));
+			g.fillRect(box.getX() + float(i) * cell + pad, box.getY() + float(j) * cell + pad, dot, dot);
+		}
+}
+
 void drawSlideSlot(juce::Graphics &g, const juce::Rectangle<float> &slot)
 {
-	g.setColour(col(skin::kCase));
+	g.setColour(skin::mc202 ? juce::Colour(0xff3d3f43) : skin::ghibli ? juce::Colour(0xff7f9470) : col(skin::kCase)); // MC-202: the housing is filled dark grey; LHASA: sage green
 	g.fillRoundedRectangle(slot, 0.5f);
-	g.setColour(col(skin::kText));
-	g.drawRoundedRectangle(slot.reduced(0.35f), 0.4f, 0.25f);
+	g.setColour(skin::mc202 ? juce::Colour(0xff4a4c4f) : col(skin::kText)); // MC-202: the housing's outline is a darker grey
+	if (skin::mc202)
+		g.drawRoundedRectangle(slot.reduced(0.5f), 0.4f, 0.7f); // MC-202: a heavier outline
+	else
+		g.drawRoundedRectangle(slot.reduced(0.35f), 0.4f, 0.25f);
+	if (skin::real) { // the slot is cut into the panel: a shadow under its top edge, a lit lip along the bottom
+		g.setGradientFill(juce::ColourGradient(juce::Colour(0xaa000000), slot.getX(), slot.getY(), juce::Colour(0x00000000), slot.getX(), slot.getY() + slot.getHeight() * 0.55f, false));
+		g.fillRoundedRectangle(slot.reduced(0.4f), 0.4f);
+		g.setColour(juce::Colour(0x40ffffff));
+		g.drawLine(slot.getX() + 0.6f, slot.getBottom() + 0.12f, slot.getRight() - 0.6f, slot.getBottom() + 0.12f, 0.18f);
+	}
 }
 
 void drawSlideHandle(juce::Graphics &g, const juce::Rectangle<float> &slot, int position, int count)
@@ -229,6 +311,26 @@ void drawSlideHandle(juce::Graphics &g, const juce::Rectangle<float> &slot, int 
 	const float x = slideDetentCentre(slot, position, count);
 	const juce::Rectangle<float> handle(x - 0.5f * kSlideHandleW, slot.getY() + 0.25f,
 	                                    kSlideHandleW, slot.getHeight() - 0.5f);
+	if (skin::real) {
+		realart::slideCap(g, x, handle.getCentreY(), handle.getHeight() * 0.98f);
+		return;
+	}
+	if (skin::mc202) { // MC-202: dark grey slider caps with a fine lighter centre line and edge
+		const auto cap = handle.expanded(0.45f, 0.12f); // chunkier: wider and a little taller
+		g.setColour(juce::Colour(0xff0e0e10)); // near-black body, as on the real slider caps
+		g.fillRoundedRectangle(cap, 0.45f);
+		g.setColour(juce::Colour(0xff5b5e63));
+		g.drawRoundedRectangle(cap.reduced(0.1f), 0.4f, 0.2f);
+		g.setColour(juce::Colour(0xff2e3033)); // fine grip ridges across the cap
+		for (int i = -2; i <= 2; ++i)
+			if (i != 0)
+				g.fillRect(cap.getCentreX() + float(i) * 0.38f - 0.05f, cap.getY() + 0.3f, 0.1f, cap.getHeight() - 0.6f);
+		// the indent line is green on the oscillator switches (and SUB SYNC / SUB OCT), orange on the rest, as on the MC-202's slider caps
+		const bool oscSwitch = (slot.getY() < 18.0f && slot.getX() < 82.0f) || (slot.getY() > 25.0f && slot.getX() > 44.0f && slot.getX() < 82.0f);
+		g.setColour(oscSwitch ? juce::Colour(0xff4fd08c) : juce::Colour(0xffe8941c));
+		g.fillRect(cap.getCentreX() - 0.18f, cap.getY() + 0.3f, 0.36f, cap.getHeight() - 0.6f);
+		return;
+	}
 	g.setColour(col(skin::kText));
 	g.fillRoundedRectangle(handle, 0.35f);
 }
@@ -265,7 +367,17 @@ void drawSlideName(juce::Graphics &g, const juce::Rectangle<float> &slot, const 
 // ====================================================================== DNA mod drawer
 // A compact second surface for the TB-303's existing extended parameters. It only edits APVTS
 // parameters already used by the voice; it does not add or replace DSP.
-class TB303ModsPanel final : public juce::Component {
+// The centred knobs (MAIN PITCH, SUB PITCH, AUX FILTER, AUX VCA) snap to exactly zero when dragged close to it. One pixel of drag moves a
+// knob by 0.004, so landing on exactly the middle by hand is nearly impossible, and a small leftover (say +0.008 of the pitch envelope)
+// would still bend every note by some 20 cents while the readout shows +0.0.
+static float snapCentred(const char *id, float v, bool fine)
+{
+	if (std::strcmp(id, "pitchenv") != 0 && std::strcmp(id, "subpitchenv") != 0 && std::strcmp(id, "auxfilter") != 0 && std::strcmp(id, "auxvca") != 0)
+		return v;
+	return std::abs(v - 0.5f) < (fine ? 0.004f : 0.01f) ? 0.5f : v;
+}
+
+class TB303ModsPanel final : public juce::Component, public juce::FileDragAndDropTarget, private juce::Timer {
 public:
     using CloseCallback = std::function<void()>;
 
@@ -290,6 +402,52 @@ public:
             m_wave = wave.convertedToFormat(juce::Image::ARGB);
     }
 
+    // USER WAVETABLE: a .wav dropped on the box above the scope (or chosen by clicking it) becomes the main oscillator's wave.
+    bool isInterestedInFileDrag(const juce::StringArray &files) override
+    {
+        if (m_page != 0)
+            return false;
+        for (const auto &f : files) {
+            const auto x = juce::File(f).getFileExtension().toLowerCase();
+            if (x == ".wav")
+                return true;
+        }
+        return false;
+    }
+    void fileDragEnter(const juce::StringArray &, int, int) override { m_dropOver = true; repaint(tableBounds().toNearestInt()); }
+    void fileDragExit(const juce::StringArray &) override { m_dropOver = false; repaint(tableBounds().toNearestInt()); }
+    void filesDropped(const juce::StringArray &files, int, int) override
+    {
+        m_dropOver = false;
+        for (const auto &f : files) {
+            const juce::File file(f);
+            const auto x = file.getFileExtension().toLowerCase();
+            if (x == ".wav") {
+                loadTable(file);
+                break;
+            }
+        }
+        repaint();
+    }
+    void loadTable(const juce::File &file)
+    {
+        const auto error = m_proc.loadWavetable(file);
+        m_tableMsg = error;
+        if (error.isEmpty()) // loading a table is asking for it: the USER WAVE switch goes on
+            if (auto *p = m_proc.params().getParameter("userwave"))
+                p->setValueNotifyingHost(1.0f);
+        repaint();
+    }
+
+    // The scope only runs while the drawer is on screen: no timer, no drawing, no reading otherwise.
+    void visibilityChanged() override
+    {
+        if (isVisible()) startTimerHz(30);
+        else stopTimer();
+    }
+
+    void setPage(int page) { m_page = juce::jlimit(0, 3, page); m_hoverDial = -1; repaint(); }
+
     void paint(juce::Graphics &g) override
     {
         const auto bounds = getLocalBounds().toFloat();
@@ -306,7 +464,7 @@ public:
         // A very faint waveform texture from the grey rule under the alien's shoulders (y 150) down
         // to the bottom of the drawer, behind everything else.
         if (m_wave.isValid()) {
-            g.setOpacity(skin::invertArt ? 0.05f : 0.10f);
+            g.setOpacity(skin::invertArt ? 0.02f : 0.04f);
             g.drawImage(skinned(m_wave), 0, 151, int(W), int(bounds.getHeight()) - 151, 0, 0, m_wave.getWidth(), m_wave.getHeight());
             g.setOpacity(1.0f);
         }
@@ -314,7 +472,7 @@ public:
         // menu and the bottom bar (host/PixelUi.h).
         constexpr int kMark = 50, kMarkX = 14, kMarkY = 3, kTextX = kMarkX + kMark + 14;
         if (m_bust.isValid()) // the alien bust, at the right of the first row
-            g.drawImage(skinned(m_bust), 1018, 61, 78, 88, 0, 0, m_bust.getWidth(), m_bust.getHeight());
+            g.drawImage(lemus::pixel::skinIndex() == 6 ? pinkTinted(m_bust) : skinned(m_bust), 1018, 108, 78, 88, 0, 0, m_bust.getWidth(), m_bust.getHeight());
         if (m_mark.isValid())
             g.drawImage(skinned(m_mark), kMarkX, kMarkY, kMark, kMark, 0, 0, m_mark.getWidth(), m_mark.getHeight());
         lemus::pixel::drawText(g, "DNA", kTextX, 8, 3, true, juce::Colour(skin::kText));
@@ -323,35 +481,135 @@ public:
         g.drawText(tr("EXTENDED VOICE CONTROLS"), kTextX + 1, 39, 420, 15, juce::Justification::centredLeft);
 
         drawButton(g, closeBounds(), "CLOSE", false, false);
+        static const char *const kPatchLabel[3] = {"SAFE", "REGULAR", "WILD"}; // the three RANDOM PATCH strengths, same green pills as the bar
+        for (int i = 0; i < 3; ++i) {
+            const auto r = patchBounds(i);
+            const bool hot = i == m_hoverPatch, press = i == m_pressPatch;
+            const juce::Colour green(0xff3ddc6a);
+            g.setColour(press ? green.brighter(0.15f) : hot ? green : juce::Colour(skin::kCase));
+            g.fillRoundedRectangle(r, 3.0f);
+            g.setColour(green);
+            g.drawRoundedRectangle(r, 3.0f, 1.0f);
+            g.setColour(hot || press ? juce::Colour(skin::kCase) : green);
+            g.setFont(juce::Font(juce::FontOptions(uiFamily(), 12.0f, juce::Font::bold)));
+            g.drawText(tr(kPatchLabel[i]), r, juce::Justification::centred);
+        }
 
         // Fine rules: one under the header, one under the option row, and vertical rules
         // between the control and modulation groups instead of relying on empty space.
         g.setColour(juce::Colour(skin::invertArt ? 0xffc4c4c4 : 0xff3f3f3f));
         g.fillRect(28.0f, 56.0f, W - 56.0f, 1.0f);
-        g.fillRect(28.0f, 150.0f, W - 56.0f, 1.0f);
-        g.fillRect(705.0f, 66.0f, 1.0f, 84.0f);
-        g.fillRect(900.0f, 66.0f, 1.0f, 84.0f);
+        g.fillRect(28.0f, 196.0f, W - 56.0f, 1.0f);
 
-        drawChoice(g, 0, choiceBounds(0), "LFO MODE", {"FREE", "SYNC"});
-        drawChoice(g, 1, choiceBounds(1), "LFO DESTINATION", {"VCF", "VCO", "VCA", "SUB"});
-        drawChoice(g, 2, choiceBounds(2), "SUB OCTAVE", {"-2", "-1", "0", "+1", "+2"});
-        drawChoice(g, 3, choiceBounds(3), "LFO 2 DESTINATION", {"VCF", "VCO", "VCA", "SUB"});
-        drawChoice(g, 4, choiceBounds(4), "LFO 2 MODE", {"FREE", "SYNC"});
-        drawToggle(g, toggleBounds(), "SUB SYNC", "subsync");
+        for (int i = 0; i < kTabCount; ++i) {
+            const auto r = tabBounds(i);
+            const bool on = i == m_page;
+            g.setColour(on ? juce::Colour(skin::kOrange) : juce::Colour(skin::kKnobFace));
+            g.fillRoundedRectangle(r, 3.0f);
+            g.setColour(on ? juce::Colour(skin::kOrange) : juce::Colour(skin::kText));
+            g.drawRoundedRectangle(r, 3.0f, 1.0f);
+            g.setColour(on ? juce::Colour(skin::kCase) : juce::Colour(skin::invertArt ? skin::kText : 0xffffffffu));
+            g.setFont(juce::Font(juce::FontOptions(uiFamily(), 12.5f, juce::Font::bold)));
+            g.drawText(tr(tabName(i)), r, juce::Justification::centred);
+        }
+        {   // a one-line summary of the open page, where the options would be on the pages that have none
+            static const char *about[kTabCount] = {
+                "Oscillator and filter: the sound's raw colour. SID PULSE sets the pulse width when the SID switch is on.",
+                "Both LFOs, the two pitch envelopes (MAIN and SUB), unison and the delay. FREE runs at the rate shown, SYNC follows the host tempo.",
+                "Auxiliary envelope, amplifier and attack controls: how each note opens, sounds and fades.",
+                "The board's six hardware trimmers and the full cut-off limit. Leave them unless you want to detune the machine."};
+            g.setColour(juce::Colour(0xff9a9a9a));
+            g.setFont(juce::Font(juce::FontOptions(uiFamily(), 11.0f, juce::Font::plain)));
+            if (m_page == 2 || m_page == 3)
+                g.drawFittedText(tr(about[m_page]), juce::Rectangle<int>(28, 118, 900, 36), juce::Justification::topLeft, 2);
+
+            else if (m_page != 1) // page 1 has five choices across the row, so no side text there
+                g.drawFittedText(tr(about[m_page]), juce::Rectangle<int>(700, 118, 300, 50), juce::Justification::topLeft, 2);
+        }
+
+        if (m_page == 1) {
+            drawChoice(g, 0, choiceBounds(0), "LFO MODE", {"FREE", "SYNC"});
+            drawChoice(g, 1, choiceBounds(1), "LFO DESTINATION", {"VCF", "VCO", "VCA", "SUB"});
+            drawChoice(g, 4, choiceBounds(4), "LFO 2 MODE", {"FREE", "SYNC"});
+            drawChoice(g, 3, choiceBounds(3), "LFO 2 DESTINATION", {"VCF", "VCO", "VCA", "SUB"});
+            drawChoice(g, 7, choiceBounds(7), "DELAY TIME MODE", {"FREE", "SYNC"});
+        } else if (m_page == 0) {
+            drawChoice(g, 2, choiceBounds(2), "SUB OCTAVE", {"-2", "-1", "0", "+1", "+2"});
+            drawSyncChoice(g, toggleBounds());
+            drawChoice(g, 5, choiceBounds(5), "DIST CURVE", {"TUBE", "TRANSISTOR", "ASYM", "FOLD"});
+            drawChoice(g, 6, choiceBounds(6), "FILTER ENVELOPE", {"NORMAL", "INVERTED"});
+        }
 
         drawSections(g);
+        drawScope(g, scopeBounds());
+        if (m_page == 0)
+            drawTable(g, tableBounds());
+        if (m_page == 0)
+            drawWaveSel(g);
 
         for (size_t i = 0; i < kDials.size(); ++i)
-            drawDial(g, int(i));
+            if (kDials[i].page == m_page)
+                drawDial(g, int(i));
+        if (m_hoverChoice >= 0) {
+            static const char *const kChoiceTip[8] = {
+                "", "", "", "", "", "",
+                "FILTER ENVELOPE: NORMAL lets the envelope open the cut-off on each note. INVERTED turns it the other way, so each note pulls the cut-off down from where the knobs set it. ENV MOD sets how far",
+                "DELAY TIME MODE: FREE runs at the time shown, SYNC locks the echoes to the host tempo (note values 1/16 to 1/2)"};
+            if (kChoiceTip[m_hoverChoice][0] != 0)
+                lemus::panel::drawTooltip(g, tr(kChoiceTip[m_hoverChoice]), {choiceBounds(m_hoverChoice).getX(), choiceBounds(m_hoverChoice).getBottom() + 8.0f}, getLocalBounds().toFloat(), kMono, kTipScale);
+        }
+        if (m_hoverPatch >= 0) {
+            static const char *const kPatchTip[3] = {"SAFE: a new sound that stays tame. Smaller ranges, gentle drive and resonance",
+                                                     "REGULAR: a new sound, the same as RANDOM PATCH in the bar",
+                                                     "WILD: a new sound with extreme settings. Can be loud and harsh"};
+            lemus::panel::drawTooltip(g, tr(kPatchTip[m_hoverPatch]), {patchBounds(m_hoverPatch).getX(), patchBounds(m_hoverPatch).getBottom() + 6.0f}, getLocalBounds().toFloat(), kMono, kTipScale);
+        }
         if (m_hoverDial >= 0) {
-            const auto tip = dialTip(kDials[size_t(m_hoverDial)].id);
+            auto tip = dialTip(kDials[size_t(m_hoverDial)].id);
+            {   // the LFO speed knobs also say what is selected right now: the note value when synced, else the speed in Hz
+                const char *hid = kDials[size_t(m_hoverDial)].id;
+                const bool one = std::strcmp(hid, "lforate") == 0, two = std::strcmp(hid, "lfo2rate") == 0;
+                if (one || two) {
+                    auto *rp = m_proc.params().getParameter(hid);
+                    auto *mp = m_proc.params().getParameter(one ? "lfomode" : "lfo2mode");
+                    const float rv = rp ? rp->getValue() : 0.0f;
+                    const juce::String now = (mp && mp->getValue() >= 0.5f)
+                        ? juce::String("SYNCED TO TEMPO: ") + tb303::lfo::divisions[size_t(juce::jlimit(0, 15, juce::roundToInt(rv * 15.0f)))].label
+                        : juce::String("FREE RUNNING: ") + juce::String(0.07 * std::pow(20000.0 / 0.07, double(rv)), 2) + " Hz";
+                    tip = "NOW " + now + ".  " + tip;
+                }
+            }
             if (tip.isNotEmpty())
-                lemus::panel::drawTooltip(g, tip, {dialX(m_hoverDial), dialY(m_hoverDial) + 46.0f}, getLocalBounds().toFloat(), kMono);
+                lemus::panel::drawTooltip(g, tip, {dialX(m_hoverDial), dialY(m_hoverDial) + 46.0f}, getLocalBounds().toFloat(), kMono, kTipScale);
         }
     }
 
     void mouseMove(const juce::MouseEvent &e) override
     {
+        int hp = -1;
+        for (int i = 0; i < 3; ++i)
+            if (patchBounds(i).contains(e.position)) hp = i;
+        if (hp != m_hoverPatch) {
+            m_hoverPatch = hp;
+            repaint();
+        }
+        {
+            int hs = -1;
+            if (m_page == 0)
+                for (int sd = 0; sd < 2; ++sd)
+                    if (waveSelArrow(sd).contains(e.position)) hs = sd;
+            if (hs != m_hoverSel) {
+                m_hoverSel = hs;
+                repaint();
+            }
+        }
+        int hc = -1;
+        for (int i = 0; i < 8; ++i)
+            if (choicePage(i) == m_page && choiceBounds(i).contains(e.position)) hc = i;
+        if (hc != m_hoverChoice) {
+            m_hoverChoice = hc;
+            repaint();
+        }
         const int d = dialAt(e.position);
         if (d != m_hoverDial) {
             m_hoverDial = d;
@@ -360,6 +618,12 @@ public:
     }
     void mouseExit(const juce::MouseEvent &) override
     {
+        if (m_hoverPatch != -1 || m_hoverChoice != -1 || m_hoverSel != -1 ) {
+            m_hoverSel = -1;
+            m_hoverPatch = -1;
+            m_hoverChoice = -1;
+            repaint();
+        }
         if (m_hoverDial != -1) {
             m_hoverDial = -1;
             repaint();
@@ -372,17 +636,54 @@ public:
             if (m_close) m_close();
             return;
         }
-        if (toggleBounds().contains(p)) {
-            toggle("subsync");
+        for (int i = 0; i < 3; ++i)
+            if (patchBounds(i).contains(p)) {
+                m_pressPatch = i;
+                m_proc.pressPatch(i == 0 ? 2 : i == 2 ? 1 : 0); // SAFE = 2, REGULAR = 0, WILD = 1
+                repaint();
+                return;
+            }
+        for (int i = 0; i < kTabCount; ++i)
+            if (tabBounds(i).contains(p)) {
+                m_page = i;
+                m_hoverDial = -1;
+                repaint();
+                return;
+            }
+        if (m_page == 0)
+            for (int sd = 0; sd < 2; ++sd)
+                if (waveSelArrow(sd).contains(p)) {
+                    stepWave(sd == 0 ? -1 : 1);
+                    return;
+                }
+        if (m_page == 0 && toggleBounds().contains(p)) {
+            setSyncPos((syncPos() + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 2 : 1)) % 3);
             repaint();
             return;
         }
-        for (int i = 0; i < 5; ++i) {
-            if (choiceBounds(i).contains(p)) {
+        for (int i = 0; i < 8; ++i) {
+            if (choicePage(i) == m_page && choiceBounds(i).contains(p)) {
                 cycleChoice(i, e.mods.isRightButtonDown() || e.mods.isShiftDown() ? -1 : 1);
                 repaint();
                 return;
             }
+        }
+        if (m_page == 0 && tableBounds().contains(p)) { // CLEAR, or anywhere else on the box: choose a file
+            if (m_proc.wavetable() != nullptr && tableClearBounds().expanded(4.0f).contains(p)) {
+                m_proc.clearWavetable();
+                if (auto *up = m_proc.params().getParameter("userwave"))
+                    up->setValueNotifyingHost(0.0f);
+                m_tableMsg = {};
+            } else {
+                m_chooser = std::make_unique<juce::FileChooser>("Choose a wavetable (.wav)", juce::File(), "*.wav");
+                m_chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                                       [this](const juce::FileChooser &c) {
+                                           if (c.getResult().existsAsFile())
+                                               loadTable(c.getResult());
+                                       });
+            }
+            repaint();
+            return;
         }
         const int dial = dialAt(p);
         if (dial >= 0) {
@@ -400,12 +701,21 @@ public:
         if (m_dragDial < 0) return;
         const float delta = (m_dragStart.y - e.position.y) * 0.004f
                           + (e.position.x - m_dragStart.x) * 0.0012f;
-        setValue(kDials[size_t(m_dragDial)].id, m_dragStartValue + delta);
+        float value = m_dragStartValue + delta;
+        if (e.mods.isShiftDown() && std::strcmp(kDials[size_t(m_dragDial)].id, "subfinetune") == 0) {
+            auto *sync = m_proc.params().getParameter("subsync");
+            value = subFineSemitone(juce::jlimit(0.0f, 1.0f, value), sync && sync->getValue() > 0.5f);
+        }
+        setValue(kDials[size_t(m_dragDial)].id, snapCentred(kDials[size_t(m_dragDial)].id, value, e.mods.isShiftDown()));
         repaint();
     }
 
     void mouseUp(const juce::MouseEvent &) override
     {
+        if (m_pressPatch != -1) {
+            m_pressPatch = -1;
+            repaint();
+        }
         if (m_dragDial >= 0) {
             if (auto *parameter = m_proc.params().getParameter(kDials[size_t(m_dragDial)].id))
                 parameter->endChangeGesture();
@@ -439,38 +749,240 @@ private:
     juce::Image m_mark; // the DNA helix, drawn top-left
     juce::Image m_wave; // the faint waveform texture behind the controls
     juce::Image m_bust; // the alien bust, drawn at the right of the first row
-    struct Dial { const char *id; const char *label; int row, col; };
-    // Every small knob on the face (20) plus the hardware trimmers (7), on a 10-column grid that
-    // follows the face's own grouping: row 0 OSC + VCF, row 1 LFO + ENV + AMP, row 2 TRIM.
-    static constexpr std::array<Dial, 32> kDials {{
-        {"subwavemorph", "SUB WAVE", 0, 0}, {"sublevel", "SUB LEVEL", 0, 1}, {"subfinetune", "SUB FINE", 0, 2},
-        {"fmwavemorph", "FM WAVE", 0, 3}, {"keytrack", "KEY TRACK", 0, 4},
-        {"filterfm", "FILTER FM", 0, 5}, {"feedback", "FEEDBACK", 0, 6}, {"overdrive", "OVERDRIVE", 0, 7},
-        {"mutate", "MUTATE", 0, 8}, {"accentdecay", "ACCENT DECAY", 0, 9},
-        {"lforate", "LFO RATE", 1, 0}, {"lfodepth", "LFO DEPTH", 1, 1},
-        {"auxattack", "AUX ATTACK", 1, 2}, {"auxdecay", "AUX DECAY", 1, 3}, {"auxfilter", "AUX FILTER", 1, 4}, {"auxvca", "AUX VCA", 1, 5},
-        {"softattack", "SOFT ATTACK", 1, 6}, {"vcarelease", "VCA RELEASE", 1, 7}, {"velocitydepth", "VELOCITY", 1, 8}, {"slidetime", "SLIDE TIME", 1, 9},
-        {"tm1", "TM1 TEMPO", 2, 0}, {"tm2", "TM2 INT", 2, 1}, {"tm3", "TM3 FREQ", 2, 2}, {"tm4", "TM4 TUNE", 2, 3},
-        {"tm5", "TM5 WIDTH", 2, 4}, {"tm6", "TM6 CV OUT", 2, 5}, {"fullcutoff", "VR3 CUT OFF", 2, 6}, {"pitchenv", "PITCH ENV", 2, 7},
-        {"lfo2rate", "LFO2 RATE", 2, 8}, {"lfo2depth", "LFO2 DEPTH", 2, 9},
-        {"vcaattack", "VCA ATTACK", 3, 0}, {"vcfattack", "VCF ATTACK", 3, 1}
+    struct Dial { const char *id; const char *label; int page, row, col; };
+    // The drawer is split into four pages (tabs) so each one is small enough to take in at a glance:
+    // 0 SOUND (oscillator and filter), 1 MODULATION (both LFOs and pitch envelope), 2 ENVELOPES (aux
+    // envelope, amplifier, attacks), 3 TRIM (the board's hardware trimmers). Each page has its own grid.
+    static constexpr std::array<Dial, 41> kDials {{
+        {"subwavemorph", "SUB WAVE", 0, 0, 0}, {"sublevel", "SUB LEVEL", 0, 0, 1}, {"subfinetune", "SUB FINE", 0, 0, 2},
+        {"fmwavemorph", "FM WAVE", 0, 0, 3}, {"keytrack", "KEY TRACK", 0, 0, 4}, {"sidpw", "SID PULSE", 0, 0, 5}, {"userlevel", "USER LEVEL", 0, 0, 6}, {"wavepos", "TABLE POS", 0, 1, 5}, {"drivetight", "DIST TIGHT", 0, 1, 6}, {"unisonvoices", "UNISON VOICES", 1, 1, 0}, {"delaytime", "DELAY TIME", 1, 1, 1}, {"delayfeedback", "DELAY FDBK", 1, 1, 2}, {"delaymix", "DELAY MIX", 1, 1, 3},
+        {"filterfm", "FILTER FM", 0, 1, 0}, {"feedback", "FEEDBACK", 0, 1, 1}, {"overdrive", "DISTORTION", 0, 1, 2},
+        {"mutate", "MUTATE", 0, 1, 3}, {"accentdecay", "ACCENT DECAY", 0, 1, 4},
+        {"lforate", "LFO RATE", 1, 0, 0}, {"lfodepth", "LFO DEPTH", 1, 0, 1},
+        {"lfo2rate", "LFO2 RATE", 1, 0, 2}, {"lfo2depth", "LFO2 DEPTH", 1, 0, 3},
+        {"pitchenv", "MAIN PITCH", 1, 0, 4}, {"subpitchenv", "SUB PITCH", 1, 0, 5},
+        {"auxattack", "AUX ATTACK", 2, 0, 0}, {"auxdecay", "AUX DECAY", 2, 0, 1}, {"auxfilter", "AUX FILTER", 2, 0, 2}, {"auxvca", "AUX VCA", 2, 0, 3},
+        {"softattack", "SOFT ATTACK", 2, 1, 2}, {"vcarelease", "VCA RELEASE", 2, 1, 3}, {"velocitydepth", "VELOCITY", 2, 1, 4}, {"slidetime", "SLIDE TIME", 2, 1, 5},
+        {"vcaattack", "VCA ATTACK", 2, 1, 0}, {"vcfattack", "VCF ATTACK", 2, 1, 1},
+        {"tm1", "TM1 TEMPO", 3, 0, 0}, {"tm2", "TM2 INT", 3, 0, 1}, {"tm3", "TM3 FREQ", 3, 0, 2}, {"tm4", "TM4 TUNE", 3, 0, 3},
+        {"tm5", "TM5 WIDTH", 3, 0, 4}, {"tm6", "TM6 CV OUT", 3, 0, 5}, {"fullcutoff", "VR3 CUT OFF", 3, 0, 6}
     }};
-    static constexpr float kGridX = 28.0f, kPitchX = 114.0f, kRowY = 214.0f, kPitchY = 96.0f;
+    static constexpr float kGridX = 28.0f, kPitchX = 114.0f, kRowY = 266.0f, kPitchY = 132.0f;
+    static constexpr float kDialScale = 1.33f; // the drawer's knobs are a third bigger than the panel's, to tweak by hand
 
     TB303Processor &m_proc;
     CloseCallback m_close;
     int m_dragDial = -1;
     int m_hoverDial = -1; // the knob under the mouse: its hover text is drawn
+    int m_pressPatch = -1; // the pill held down
+    int m_hoverChoice = -1; // the dropdown under the mouse: its hover text is drawn
+    int m_hoverSel = -1; // the factory-wave arrow under the mouse
+    int m_hoverPatch = -1; // the SAFE / REGULAR / WILD pill under the mouse
     juce::Point<float> m_dragStart;
     float m_dragStartValue = 0.0f;
+    bool m_dropOver = false;
+    juce::String m_tableMsg;
+    std::unique_ptr<juce::FileChooser> m_chooser;
 
     juce::Rectangle<float> closeBounds() const { return {getWidth() - 120.0f, 14.0f, 92.0f, 30.0f}; }
-    juce::Rectangle<float> choiceBounds(int i) const { static const float xs[5] = {28.0f, 196.0f, 728.0f, 532.0f, 364.0f}; // LFO MODE, LFO DEST, SUB OCTAVE, LFO 2 DEST, LFO 2 MODE
-        return {xs[i], 66.0f, 150.0f, 84.0f}; }
-    juce::Rectangle<float> toggleBounds() const { return {924.0f, 66.0f, 90.0f, 84.0f}; }
+    juce::Rectangle<float> patchBounds(int i) const { return {getWidth() - 442.0f + float(i) * 100.0f, 14.0f, 92.0f, 30.0f}; } // three pills left of CLOSE
+    void timerCallback() override { repaint(scopeBounds().expanded(2).toNearestInt()); }
+
+    // The scope fills whatever room the open tab leaves free.
+    // The USER WAVETABLE box, just above the scope.
+    juce::Rectangle<float> tableBounds() const { return {832.0f, 210.0f, 340.0f, 100.0f}; }
+    // The factory-wave selector: a back / forward pair either side of the table's name, in the strip above the box.
+    juce::Rectangle<float> waveSelBounds() const { return {832.0f, 162.0f, 176.0f, 34.0f}; }
+    juce::Rectangle<float> waveSelArrow(int side) const { auto r = waveSelBounds(); return side == 0 ? r.removeFromLeft(32.0f) : r.removeFromRight(32.0f); }
+    void drawWaveSel(juce::Graphics &g)
+    {
+        const auto r = waveSelBounds();
+        const int cur = m_proc.factoryIndex();
+        g.setColour(juce::Colour(skin::kKnobFace));
+        g.fillRoundedRectangle(r, 3.0f);
+        g.setColour(juce::Colour(skin::kText));
+        g.drawRoundedRectangle(r, 3.0f, 1.0f);
+        for (int side = 0; side < 2; ++side) {
+            const auto a = waveSelArrow(side);
+            const bool hot = m_hoverSel == side;
+            g.setColour(hot ? juce::Colour(skin::kOrange) : juce::Colour(skin::kText));
+            g.drawLine(side == 0 ? a.getRight() : a.getX(), r.getY() + 5.0f, side == 0 ? a.getRight() : a.getX(), r.getBottom() - 5.0f, 0.6f);
+            const float cx = a.getCentreX(), cy = a.getCentreY(), d = 6.0f, s = side == 0 ? -1.0f : 1.0f;
+            juce::Path tri;
+            tri.addTriangle(cx + s * d * 0.6f, cy, cx - s * d * 0.4f, cy - d, cx - s * d * 0.4f, cy + d);
+            g.fillPath(tri);
+        }
+        const auto mid = r.reduced(34.0f, 0.0f);
+        g.setColour(juce::Colour(skin::invertArt ? skin::kText : 0xffffffffu));
+        g.setFont(juce::Font(juce::FontOptions(uiFamily(), 10.5f, juce::Font::bold)));
+        g.drawText(cur >= 0 ? m_proc.factoryName(cur) : juce::String("FACTORY WAVES"), mid.withTrimmedBottom(12.0f), juce::Justification::centred);
+        g.setColour(juce::Colour(0xff9a9a9a));
+        g.setFont(juce::Font(juce::FontOptions(uiFamily(), 9.0f, juce::Font::plain)));
+        g.drawText(cur >= 0 ? juce::String(cur + 1) + " / " + juce::String(m_proc.factoryCount()) : juce::String("CLICK AN ARROW"), mid.withTrimmedTop(18.0f), juce::Justification::centred);
+    }
+    void stepWave(int dir)
+    {
+        const int n = m_proc.factoryCount(), cur = m_proc.factoryIndex();
+        m_proc.loadFactoryTable(cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + dir + n) % n);
+        if (auto *p = m_proc.params().getParameter("userwave")) // choosing a table is asking for it: the USER WAVE switch goes on
+            p->setValueNotifyingHost(1.0f);
+        m_tableMsg = {};
+        repaint();
+    }
+    juce::Rectangle<float> tableClearBounds() const { return {1152.0f - 62.0f, 214.0f, 56.0f, 16.0f}; }
+    void drawTable(juce::Graphics &g, juce::Rectangle<float> boxF)
+    {
+        namespace px = lemus::pixel;
+        const auto box = boxF.toNearestInt();
+        const auto table = m_proc.wavetable();
+        const bool light = skin::invertArt;
+        px::drawBox(g, box, 2, px::black, m_dropOver ? juce::Colour(skin::kOrange) : px::white);
+        const auto in = box.reduced(6);
+        g.setFont(juce::Font(juce::FontOptions(uiFamily(), 10.0f, juce::Font::bold)));
+        g.setColour(juce::Colour(skin::kOrange));
+        g.drawText("USER WAVETABLE", in.getX() + 2, in.getY(), 140, 14, juce::Justification::centredLeft);
+        const auto area = juce::Rectangle<int>(in.getX() + 2, in.getY() + 17, in.getWidth() - 4, in.getHeight() - 19);
+        const juce::Colour ink = juce::Colour(light ? 0xff202020 : 0xffffffff);
+        if (table == nullptr || !table->valid()) {
+            g.setColour(juce::Colour(0xff9a9a9a));
+            g.drawText("EMPTY", in.getRight() - 62, in.getY(), 60, 14, juce::Justification::centredRight);
+            // a dashed frame
+            g.setColour(juce::Colour(0xff6a6a6a));
+            for (int x = area.getX(); x < area.getRight(); x += 8) {
+                g.fillRect(x, area.getY(), juce::jmin(4, area.getRight() - x), 1);
+                g.fillRect(x, area.getBottom() - 1, juce::jmin(4, area.getRight() - x), 1);
+            }
+            for (int y = area.getY(); y < area.getBottom(); y += 8) {
+                g.fillRect(area.getX(), y, 1, juce::jmin(4, area.getBottom() - y));
+                g.fillRect(area.getRight() - 1, y, 1, juce::jmin(4, area.getBottom() - y));
+            }
+            g.setColour(ink);
+            g.setFont(juce::Font(juce::FontOptions(uiFamily(), 11.0f, juce::Font::bold)));
+            g.drawText(m_tableMsg.isNotEmpty() ? m_tableMsg : juce::String("DROP A .WAV FILE HERE"), area.withTrimmedBottom(20), juce::Justification::centred);
+            g.setColour(juce::Colour(0xff9a9a9a));
+            g.setFont(juce::Font(juce::FontOptions(uiFamily(), 9.5f, juce::Font::plain)));
+            g.drawText("or click to choose one. Serum-style tables work, up to 64 frames", area.withTrimmedTop(area.getHeight() - 28), juce::Justification::centred);
+            return;
+        }
+        g.setColour(juce::Colour(0xff9a9a9a));
+        g.setFont(juce::Font(juce::FontOptions(uiFamily(), 9.5f, juce::Font::plain)));
+        g.drawText(juce::String(table->name()).toUpperCase().substring(0, 22) + "  " + juce::String(table->frames()) + (table->frames() == 1 ? " FRAME" : " FRAMES"),
+                   in.getX() + 120, in.getY(), in.getWidth() - 190, 14, juce::Justification::centredRight);
+        g.setColour(ink.withAlpha(0.8f));
+        g.setFont(juce::Font(juce::FontOptions(uiFamily(), 9.5f, juce::Font::bold)));
+        g.drawText("CLEAR", tableClearBounds().toNearestInt(), juce::Justification::centredRight);
+        // centre line, then the frames: the others faint, the one WAVE POS points at bright (between two frames it blends them)
+        g.setColour(juce::Colour(light ? 0xffb8b8b8 : 0xff2e2e2e));
+        g.fillRect(area.getX(), area.getCentreY(), area.getWidth(), 1);
+        const int n = table->frames();
+        auto frameLine = [&](auto sampleAt, juce::Colour c, float thick) {
+            juce::Path path;
+            const float half = float(area.getHeight()) * 0.5f - 2.0f;
+            for (int k = 0; k <= area.getWidth(); ++k) {
+                const float x = float(area.getX() + k);
+                const float y = float(area.getCentreY()) - half * sampleAt(float(k) / float(area.getWidth()));
+                if (k == 0) path.startNewSubPath(x, y);
+                else path.lineTo(x, y);
+            }
+            g.setColour(c);
+            g.strokePath(path, juce::PathStrokeType(thick));
+        };
+        const int step = juce::jmax(1, n / 12);
+        for (int f = 0; f < n; f += step)
+            frameLine([&](float u) { return table->shape(f, juce::jmin(2047, int(u * 2048.0f))); }, ink.withAlpha(0.14f), 1.0f);
+        const float fp = float(juce::jlimit(0.0f, 1.0f, m_proc.params().getParameter("wavepos")->getValue())) * float(n - 1);
+        const int f0 = int(fp), f1 = juce::jmin(n - 1, f0 + 1);
+        const float ft = fp - float(f0);
+        frameLine([&](float u) {
+            const int i = juce::jmin(2047, int(u * 2048.0f));
+            return table->shape(f0, i) + ft * (table->shape(f1, i) - table->shape(f0, i));
+        }, ink, 1.6f);
+    }
+    juce::Rectangle<float> scopeBounds() const
+    {
+        return {832.0f, 318.0f, 340.0f, 130.0f}; // the bottom-right corner, the same on every tab
+    }
+
+    // A larger, more lifelike version of the bar's tracker scope: the same black box, white outline and thin
+    // white trace, now with a graticule, a soft phosphor glow under the line and a trigger marker.
+    void drawScope(juce::Graphics &g, juce::Rectangle<float> boxF)
+    {
+        namespace px = lemus::pixel;
+        const auto box = boxF.toNearestInt();
+        px::drawBox(g, box, 2, px::black, px::white);
+        const auto in = box.reduced(5);
+        const bool light = skin::invertArt;
+        const juce::Colour grid = juce::Colour(light ? 0xffb8b8b8 : 0xff2e2e2e), gridHi = juce::Colour(light ? 0xff8a8a8a : 0xff4a4a4a);
+        const int cols = 10, rows = 6;
+        for (int i = 1; i < cols; ++i) {
+            g.setColour(i == cols / 2 ? gridHi : grid);
+            g.fillRect(in.getX() + in.getWidth() * i / cols, in.getY(), 1, in.getHeight());
+        }
+        for (int j = 1; j < rows; ++j) {
+            g.setColour(j == rows / 2 ? gridHi : grid);
+            g.fillRect(in.getX(), in.getY() + in.getHeight() * j / rows, in.getWidth(), 1);
+        }
+        g.setColour(gridHi); // fine ticks along the centre lines, as on a real graticule
+        const int cy = in.getCentreY(), cx = in.getCentreX();
+        for (int i = 0; i <= cols * 5; ++i)
+            g.fillRect(in.getX() + in.getWidth() * i / (cols * 5), cy - 2, 1, 5);
+        for (int j = 0; j <= rows * 5; ++j)
+            g.fillRect(cx - 2, in.getY() + in.getHeight() * j / (rows * 5), 5, 1);
+        g.setColour(juce::Colour(skin::kText).withAlpha(0.8f));
+        g.setFont(juce::Font(juce::FontOptions(uiFamily(), 10.0f, juce::Font::bold)));
+        g.drawText("SCOPE", in.getX() + 4, in.getY() + 2, 60, 12, juce::Justification::centredLeft);
+
+        float s[2048];
+        const int n = m_proc.scopeSnapshot(s, 2048);
+        double mean = 0;
+        for (int i = 0; i < n; ++i) mean += s[i];
+        mean /= juce::jmax(1, n);
+        float peak = 0.0f;
+        for (int i = 0; i < n; ++i) peak = juce::jmax(peak, std::abs(s[i] - float(mean)));
+        const juce::Colour trace = juce::Colour(light ? 0xff202020 : 0xffffffff);
+        if (peak < 1.0e-4f) {
+            g.setColour(trace.withAlpha(0.35f));
+            g.fillRect(in.getX(), cy, in.getWidth(), 1);
+            return;
+        }
+        int i0 = 0; // a rising crossing, so a steady note holds still
+        for (int i = 1; i < n / 2; ++i)
+            if (s[i - 1] < mean && s[i] >= mean) { i0 = i; break; }
+        const float gain = (float(in.getHeight()) * 0.5f - 3.0f) / juce::jmax(peak, 0.05f);
+        const int span = juce::jmin(n - i0, 1024);
+        juce::Path line;
+        for (int k = 0; k < in.getWidth(); ++k) {
+            const float pos = float(i0) + float(k) * float(span - 1) / float(juce::jmax(1, in.getWidth() - 1));
+            const int a = int(pos);
+            const float f = pos - float(a), v = s[a] + (s[juce::jmin(n - 1, a + 1)] - s[a]) * f - float(mean);
+            const float y = juce::jlimit(float(in.getY() + 1), float(in.getBottom() - 2), float(cy) - v * gain);
+            if (k == 0) line.startNewSubPath(float(in.getX()), y);
+            else line.lineTo(float(in.getX() + k), y);
+        }
+        g.setColour(trace.withAlpha(0.14f));   // the soft glow
+        g.strokePath(line, juce::PathStrokeType(5.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour(trace.withAlpha(0.30f));
+        g.strokePath(line, juce::PathStrokeType(2.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour(trace);
+        g.strokePath(line, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour(juce::Colour(skin::kOrange)); // the trigger marker
+        juce::Path t; t.addTriangle(float(in.getX()), float(cy) - 4.0f, float(in.getX()), float(cy) + 4.0f, float(in.getX()) + 6.0f, float(cy));
+        g.fillPath(t);
+    }
+
+    int m_page = 0;
+    static constexpr int kTabCount = 4;
+    static const char *tabName(int i) { static const char *n[kTabCount] = {"SOUND", "MODULATION", "ENVELOPES", "TRIM"}; return n[i]; }
+    juce::Rectangle<float> tabBounds(int i) const { return {28.0f + 168.0f * float(i), 68.0f, 160.0f, 32.0f}; }
+    // Which page each option belongs to: SUB OCTAVE and SUB SYNC on SOUND, the LFO options on MODULATION.
+    static int choicePage(int i) { return i == 2 || i == 5 || i == 6 ? 0 : 1; }
+    // LFO MODE, LFO DEST, SUB OCTAVE, LFO 2 DEST, LFO 2 MODE
+    juce::Rectangle<float> choiceBounds(int i) const { static const float xs[8] = {28.0f, 196.0f, 28.0f, 532.0f, 364.0f, 330.0f, 498.0f, 700.0f};
+        return {xs[i], 112.0f, 150.0f, 72.0f}; }
+    juce::Rectangle<float> toggleBounds() const { return {196.0f, 112.0f, 110.0f, 72.0f}; }
     static float dialX(int i) { return kGridX + kPitchX * (0.5f + float(kDials[size_t(i)].col)); }
     static float dialY(int i) { return kRowY + kPitchY * float(kDials[size_t(i)].row); }
-    juce::Rectangle<float> dialCell(int i) const { return {dialX(i) - kPitchX * 0.5f, dialY(i) - 50.0f, kPitchX, kPitchY}; }
+    juce::Rectangle<float> dialCell(int i) const { return {dialX(i) - kPitchX * 0.5f, dialY(i) - 62.0f, kPitchX, kPitchY}; }
     juce::Point<float> dialCentre(int i) const { return {dialX(i), dialY(i)}; }
 
     // A fine orange bracket over a group of columns, the group's name set into it: the path the
@@ -479,7 +991,7 @@ private:
     {
         const juce::String title = tr(titleIn);
         const float x0 = kGridX + kPitchX * float(col0) + 5.0f, x1 = kGridX + kPitchX * float(col0 + cols) - 5.0f;
-        const float y = kRowY + kPitchY * float(row) - 62.0f + 9.0f;
+        const float y = kRowY + kPitchY * float(row) - 62.0f;
         const auto orange = juce::Colour(skin::kOrange);
         const juce::Font font(juce::FontOptions(uiFamily(), 12.5f, juce::Font::bold));
         juce::GlyphArrangement ga;
@@ -496,21 +1008,24 @@ private:
 
     void drawSections(juce::Graphics &g)
     {
-        drawBracket(g, 0, 0, 5, "OSC  OSCILLATOR PATH");
-        drawBracket(g, 0, 5, 5, "VCF  FILTER PATH");
-        drawBracket(g, 1, 0, 2, "LFO  MODULATION");
-        drawBracket(g, 1, 2, 4, "ENV  AUX ENVELOPE");
-        drawBracket(g, 1, 6, 4, "AMP  AMPLIFIER PATH");
-        drawBracket(g, 2, 0, 7, "TRIM  HARDWARE CALIBRATION");
-        drawBracket(g, 2, 7, 1, "PITCH ENV");
-        drawBracket(g, 2, 8, 2, "LFO 2  MODULATION");
-        drawBracket(g, 3, 0, 2, "ATTACK  PAD SWEEPS");
-        g.setColour(juce::Colour(0xff9a9a9a));
-        g.setFont(juce::Font(juce::FontOptions(uiFamily(), 11.0f, juce::Font::plain)));
-        g.drawFittedText("Double-click any knob to return it to its factory setting. The trimmers act as the "
-                         "board's six trimmers did.",
-                         juce::Rectangle<int>(430, 14, 600, 36),
-                         juce::Justification::topLeft, 2);
+        if (m_page == 0) {
+            drawBracket(g, 0, 0, 7, "OSC  OSCILLATOR PATH");
+            drawBracket(g, 1, 0, 5, "VCF  FILTER PATH");
+            drawBracket(g, 1, 5, 2, "TABLE  AND  TIGHT");
+        } else if (m_page == 1) {
+            drawBracket(g, 0, 0, 2, "LFO  MODULATION");
+            drawBracket(g, 0, 2, 2, "LFO 2  MODULATION");
+            drawBracket(g, 0, 4, 2, "PITCH ENV  MAIN / SUB");
+            drawBracket(g, 1, 0, 1, "UNISON");
+            drawBracket(g, 1, 1, 3, "DELAY  ECHO");
+        } else if (m_page == 2) {
+            drawBracket(g, 0, 0, 4, "ENV  AUX ENVELOPE");
+            drawBracket(g, 1, 2, 4, "AMP  AMPLIFIER PATH");
+            drawBracket(g, 1, 0, 2, "ATTACK  PAD SWEEPS");
+        } else {
+            drawBracket(g, 0, 0, 7, "TRIM  HARDWARE CALIBRATION");
+        }
+        // (the old "double-click any knob" hint is gone from the header: it is in the help page under DBL-CLICK)
     }
 
     void drawSection(juce::Graphics &g, float x, const juce::String &text)
@@ -537,12 +1052,45 @@ private:
         g.setColour(juce::Colour(skin::kText));
         g.setFont(juce::Font(juce::FontOptions(uiFamily(), 11.0f, juce::Font::bold)));
         g.drawText(tr(label), r.removeFromTop(18.0f), juce::Justification::centredLeft);
-        const char *id = index == 0 ? "lfomode" : index == 1 ? "lfodest" : index == 3 ? "lfo2dest" : index == 4 ? "lfo2mode" : "suboctave";
+        const char *id = index == 0 ? "lfomode" : index == 1 ? "lfodest" : index == 3 ? "lfo2dest" : index == 4 ? "lfo2mode" : index == 5 ? "driveshape" : index == 6 ? "envinvert" : index == 7 ? "delaysync" : "suboctave";
         auto *parameter = m_proc.params().getParameter(id);
         const int count = items.size();
         const int pos = parameter ? juce::jlimit(0, count - 1, juce::roundToInt(parameter->getValue() * float(count - 1))) : 0;
         const juce::Rectangle<float> box(r.getX(), r.getY() + 22.0f, r.getWidth(), 36.0f);
         drawButton(g, box, tr(items[pos]), false, false);
+        g.setColour(juce::Colour(skin::invertArt ? skin::kText : 0xffffffffu));
+        juce::Path arrow;
+        const float x = box.getRight() - 18.0f, y = box.getCentreY() - 1.0f;
+        arrow.startNewSubPath(x - 5.0f, y - 2.0f);
+        arrow.lineTo(x, y + 2.0f);
+        arrow.lineTo(x + 5.0f, y - 2.0f);
+        g.strokePath(arrow, juce::PathStrokeType(1.6f));
+    }
+
+    // SUB SYNC reads OFF / SOFT / HARD: "subsync" is on for both syncs, "softsync" picks the soft one.
+    int syncPos() const
+    {
+        auto *on = m_proc.params().getParameter("subsync");
+        auto *soft = m_proc.params().getParameter("softsync");
+        if (!on || on->getValue() <= 0.5f)
+            return 0;
+        return soft && soft->getValue() > 0.5f ? 1 : 2;
+    }
+    void setSyncPos(int pos)
+    {
+        if (auto *on = m_proc.params().getParameter("subsync"))
+            on->setValueNotifyingHost(pos > 0 ? 1.0f : 0.0f);
+        if (auto *soft = m_proc.params().getParameter("softsync"))
+            soft->setValueNotifyingHost(pos == 1 ? 1.0f : 0.0f);
+    }
+    void drawSyncChoice(juce::Graphics &g, juce::Rectangle<float> r)
+    {
+        static const char *const names[3] = {"OFF", "SOFT", "HARD"};
+        g.setColour(juce::Colour(skin::kText));
+        g.setFont(juce::Font(juce::FontOptions(uiFamily(), 11.0f, juce::Font::bold)));
+        g.drawText(tr("SUB SYNC"), r.removeFromTop(18.0f), juce::Justification::centredLeft);
+        const juce::Rectangle<float> box(r.getX(), r.getY() + 22.0f, r.getWidth(), 36.0f);
+        drawButton(g, box, tr(names[syncPos()]), false, false);
         g.setColour(juce::Colour(skin::invertArt ? skin::kText : 0xffffffffu));
         juce::Path arrow;
         const float x = box.getRight() - 18.0f, y = box.getCentreY() - 1.0f;
@@ -583,32 +1131,36 @@ private:
 
         g.setColour(juce::Colour(skin::kText));
         g.setFont(juce::Font(juce::FontOptions(uiFamily(), 11.5f, juce::Font::bold)));
-        g.drawText(tr(kDials[size_t(i)].label), c.x - 57.0f, c.y - 45.0f, 114.0f, 16.0f, juce::Justification::centred);
+        g.drawText(tr(kDials[size_t(i)].label), c.x - 57.0f, c.y - 55.0f, 114.0f, 16.0f, juce::Justification::centred);
 
         // Fine printed scale and a square zero marker, as on the panel's flat knobs.
         for (int k = 0; k <= 10; ++k) {
             if (k == 5) continue;
-            const float a = juce::degreesToRadians(-150.0f + 30.0f * k);
-            const float r0 = 21.0f, r1 = 23.5f;
+            const float tickSpan = skin::real ? 120.0f : 150.0f; // the photo knob turns about 240 degrees
+            const float a = juce::degreesToRadians(-tickSpan + (tickSpan / 5.0f) * k);
+            const float r0 = 21.0f * kDialScale, r1 = 23.5f * kDialScale;
             g.drawLine(c.x + r0 * std::sin(a), c.y - r0 * std::cos(a),
                        c.x + r1 * std::sin(a), c.y - r1 * std::cos(a), 1.0f);
         }
-        g.fillRect(c.x - 1.5f, c.y - 26.0f, 3.0f, 3.0f);
+        g.fillRect(c.x - 2.0f, c.y - 26.0f * kDialScale, 4.0f, 4.0f);
 
         const float angle = juce::degreesToRadians(-150.0f + 300.0f * value);
-        if (skin::gel) {
-            gel::gelDisc(g, c.x, c.y, 18.0f, gel::babyBlue(), 1.0f);
+        if (skin::real) {
+            realknobs::shadow(g, c.x, c.y, 19.0f * kDialScale);
+            realknobs::knob(g, c.x, c.y, 19.0f * kDialScale, value);
+        } else if (skin::gel) {
+            gel::gelDisc(g, c.x, c.y, 18.0f * kDialScale, gel::babyBlue(), 1.0f);
         } else {
             g.setColour(juce::Colour(skin::kKnobFace));
-            g.fillEllipse(c.x - 18.0f, c.y - 18.0f, 36.0f, 36.0f);
+            g.fillEllipse(c.x - 18.0f * kDialScale, c.y - 18.0f * kDialScale, 36.0f * kDialScale, 36.0f * kDialScale);
             g.setColour(juce::Colour(skin::kText));
-            g.drawEllipse(c.x - 18.0f, c.y - 18.0f, 36.0f, 36.0f, 1.0f);
+            g.drawEllipse(c.x - 18.0f * kDialScale, c.y - 18.0f * kDialScale, 36.0f * kDialScale, 36.0f * kDialScale, 1.0f);
         }
-        {
+        if (!skin::real) {
             if (!skin::gel)
-                drawKnobGloss(g, c.x, c.y, 18.0f, angle, value, 1.4f);
+                drawKnobGloss(g, c.x, c.y, 18.0f * kDialScale, angle, value, 1.4f);
             // Position shown by one small orange dot, set in from the rim.
-            const float dr = 2.6f, dd = 12.6f;
+            const float dr = 2.6f * kDialScale, dd = 12.6f * kDialScale;
             g.setColour(skin::gel ? juce::Colours::white : juce::Colour(skin::kOrange));
             g.fillEllipse(c.x + dd * std::sin(angle) - dr, c.y - dd * std::cos(angle) - dr, 2 * dr, 2 * dr);
         }
@@ -624,9 +1176,12 @@ private:
                     valueText = juce::String(0.07 * std::pow(20000.0 / 0.07, double(value)), 2) + " Hz";
             }
         }
+        if (std::strcmp(kDials[size_t(i)].id, "delaytime") == 0)
+            if (auto *sync = m_proc.params().getParameter("delaysync"); sync && sync->getValue() >= 0.5f)
+                valueText = juce::String(TB303Processor::delayDivName(TB303Processor::delayDivIndex(value))) + "  SYNC"; // the note value while synced
         g.setColour(juce::Colour(skin::invertArt ? 0xff4a4a4a : 0xffc8c8c8));
         g.setFont(juce::Font(juce::FontOptions(uiFamily(), 10.5f, juce::Font::plain)));
-        g.drawText(valueText, c.x - 57.0f, c.y + 24.0f, 114.0f, 14.0f, juce::Justification::centred);
+        g.drawText(valueText, c.x - 57.0f, c.y + 24.0f * kDialScale + 2.0f, 114.0f, 14.0f, juce::Justification::centred);
     }
 
     // What each knob does, shown while the mouse is over it.
@@ -635,15 +1190,19 @@ private:
         static const std::map<std::string, const char *> tips{
             {"subwavemorph", "SUB WAVE: morphs the sub oscillator's shape, from a plain square toward a rounder tone"},
             {"sublevel", "SUB LEVEL: how much of the sub oscillator is mixed in with the main one"},
-            {"subfinetune", "SUB FINE: detunes the sub oscillator in cents, centre is in tune"},
+            {"subfinetune", "SUB FINE: detunes the sub oscillator, centre is in tune. TIP: hold SHIFT and drag to move it in whole semitones"},
             {"fmwavemorph", "FM WAVE: the shape of the wave that frequency-modulates the filter (see FILTER FM)"},
             {"keytrack", "KEY TRACK: the filter cutoff follows the note you play, so high notes are brighter"},
             {"filterfm", "FILTER FM: how much the oscillator wobbles the filter cutoff at audio rate"},
             {"feedback", "FEEDBACK: feeds the output back into the filter for a harder, more resonant acid bite"},
-            {"overdrive", "OVERDRIVE: pushes the signal into soft clipping for grit"},
+            {"overdrive", "DIST: how hard the signal is pushed into the distortion. PRE/POST switch is under VOLUME. Pick the curve (TUBE, TRANSISTOR, ASYM, FOLD) and TIGHT in the MODS drawer"},
+            {"delaytime", "DELAY TIME: how far apart the echoes are, from a short slapback to a second. SHIFT-click the knob to sync it to the tempo: it then steps through note values (1/16 up to 1/2), shown under the knob. SHIFT-click again for free time. Only heard when DELAY MIX is up"},
+            {"delayfeedback", "DELAY FEEDBACK: how many times the echo repeats. Each repeat gets darker and bounces between left and right. Turn it right for long trails"},
+            {"delaymix", "DELAY MIX: how loud the echoes are. At zero the delay is off. Turn it up to hear it"},
+            {"userlevel", "USER LEVEL: how loud the USER WAVE is mixed in with the SAW, SUB or SQR. Turn it up to hear your wavetable, down to bring back the plain oscillator. Has no effect while the USER WAVE switch is off"},
             {"mutate", "MUTATE: slowly drifts cutoff, resonance and ENV MOD at random for living, shifting sounds"},
             {"accentdecay", "ACCENT DECAY: how long an accented note's extra filter sweep takes to fade"},
-            {"lforate", "LFO RATE: speed of the first LFO. In SYNC mode it counts note values of the host tempo"},
+            {"lforate", "LFO RATE: speed of the first LFO. SHIFT-click the knob to sync it to the tempo (it then counts note values of the host tempo), SHIFT-click again for free running"},
             {"lfodepth", "LFO DEPTH: how far the first LFO moves its destination"},
             {"auxattack", "AUX ATTACK: rise time of the extra envelope"},
             {"auxdecay", "AUX DECAY: fall time of the extra envelope"},
@@ -660,11 +1219,18 @@ private:
             {"tm5", "TM5 WIDTH: the board's volts-per-octave trimmer, how wide an octave is"},
             {"tm6", "TM6 CV OUT: the board's control voltage reference trimmer"},
             {"fullcutoff", "VR3 CUT OFF: how high a fully turned CUT OFF knob reaches. Double-click for the shipped 2.3 kHz"},
-            {"pitchenv", "PITCH ENV: how much each note's envelope bends its pitch, up (right) or down (left)"},
-            {"lfo2rate", "LFO2 RATE: speed of the second LFO"},
+            {"pitchenv", "MAIN PITCH ENV: how much each note's envelope bends the MAIN oscillator's pitch, up (right) or down (left)"},
+            {"subpitchenv", "SUB PITCH ENV: the same for the SUB oscillator alone, so the two can bend on their own"},
+            {"lfo2rate", "LFO2 RATE: speed of the second LFO. SHIFT-click the knob to sync it to the tempo, SHIFT-click again for free running"},
             {"lfo2depth", "LFO2 DEPTH: how far the second LFO moves its destination"},
             {"vcaattack", "VCA ATTACK: the volume rises over this time instead of starting at once, for pads"},
             {"vcfattack", "VCF ATTACK: the filter opens over this time instead of at once, for sweeping pads"},
+            {"sidpw", "SID PULSE: the pulse width of the SID oscillator (SQR position, SID switch on). Centre is a square"},
+            {"drivetight", "DIST TIGHT: rolls the bass off before the distortion so low notes stay tight instead of farting out. Up = tighter. The curve is the DIST CURVE choice above"},
+            {"unisonvoices", "UNISON VOICES: how many saws are stacked when the UNISON button in the bar is on, 2 to 7, on any waveform"},
+            {"stereospread", "S. SPREAD: stereo width. Turn it up and the sound spreads wider across left and right, the same loudness each side. It folds down to mono cleanly: the same tone, no cancelling"},
+            {"unispread", "U. SPREAD: how far the stacked oscillators are detuned from each other. Low = a slow chorus, high = a wide supersaw"},
+            {"wavepos", "TABLE POS: which frame of your wavetable plays (USER WAVE switch on). Between two frames it blends them"},
         };
         const auto it = tips.find(id);
         return it == tips.end() ? juce::String() : juce::String(it->second);
@@ -673,7 +1239,7 @@ private:
     int dialAt(juce::Point<float> p) const
     {
         for (int i = 0; i < int(kDials.size()); ++i)
-            if (dialCell(i).contains(p))
+            if (kDials[size_t(i)].page == m_page && dialCell(i).contains(p))
                 return i;
         return -1;
     }
@@ -686,8 +1252,8 @@ private:
 
     void cycleChoice(int index, int direction)
     {
-        const char *id = index == 0 ? "lfomode" : index == 1 ? "lfodest" : index == 3 ? "lfo2dest" : index == 4 ? "lfo2mode" : "suboctave";
-        const int count = index == 0 || index == 4 ? 2 : (index == 1 || index == 3) ? 4 : 5;
+        const char *id = index == 0 ? "lfomode" : index == 1 ? "lfodest" : index == 3 ? "lfo2dest" : index == 4 ? "lfo2mode" : index == 5 ? "driveshape" : index == 6 ? "envinvert" : index == 7 ? "delaysync" : "suboctave";
+        const int count = index == 0 || index == 4 || index == 6 || index == 7 ? 2 : (index == 1 || index == 3 || index == 5) ? 4 : 5;
         if (auto *parameter = m_proc.params().getParameter(id)) {
             const int old = juce::roundToInt(parameter->getValue() * float(count - 1));
             const int next = (old + direction + count) % count;
@@ -708,7 +1274,9 @@ private:
 HardwareView::HardwareView(TB303Processor &p) : m_proc(p)
 {
 	setSize(kWidth, kHeight);
-	setWantsKeyboardFocus(true);
+	// In a DAW the computer keys stay the DAW's (its computer MIDI keyboard, shortcuts): the panel takes them only in the standalone
+	// app, or while a name is being typed.
+	setWantsKeyboardFocus(juce::JUCEApplicationBase::isStandaloneApp());
 	setOpaque(true);
 
 	juce::MemoryInputStream dnaLogoIn(dna_logo::kPng, dna_logo::kPngSize, false);
@@ -738,13 +1306,20 @@ HardwareView::HardwareView(TB303Processor &p) : m_proc(p)
 	knob("knob_vcarelease", "vcarelease");
     knob("knob_keytrack", "keytrack");
     knob("knob_pitchenv", "pitchenv");
+    knob("knob_subpitchenv", "subpitchenv");
     knob("knob_vcaattack", "vcaattack");
     knob("knob_vcfattack", "vcfattack");
     knob("knob_lfo2rate", "lfo2rate");
     knob("knob_lfo2depth", "lfo2depth");
     knob("knob_overdrive", "overdrive");
+    knob("knob_spread", "unispread");
+    knob("knob_stspread", "stereospread");
     knob("knob_fmwavemorph", "fmwavemorph");
 	knob("knob_mutate", "mutate");
+	knob("knob_userlevel", "userlevel");
+	knob("knob_delaytime", "delaytime");
+	knob("knob_delayfeedback", "delayfeedback");
+	knob("knob_delaymix", "delaymix");
 	knob("knob_lforate", "lforate");
 
 	knob("knob_lfodepth", "lfodepth");
@@ -863,6 +1438,12 @@ void HardwareView::resized()
     layoutModsDrawer();
 }
 
+void HardwareView::setModsPage(int page)
+{
+    if (m_modsPanel)
+        m_modsPanel->setPage(page);
+}
+
 void HardwareView::setModsOpen(bool open)
 {
 	if (!m_modsPanel || m_modsOpen == open)
@@ -897,8 +1478,15 @@ juce::String HardwareView::paramText(const char *id) const
     if (std::strcmp(id, "lfo2rate") == 0) {
         const double rate = std::clamp(double(paramValue("lfo2rate")), 0.0, 1.0);
         if (paramValue("lfo2mode") >= 0.5f)
-            return "LFO2 RATE  " + juce::String(tb303::lfo::divisions[size_t(std::clamp(int(std::lround(rate * 15.0)), 0, 15))].label);
+            return "LFO2 RATE  SYNC  " + juce::String(tb303::lfo::divisions[size_t(std::clamp(int(std::lround(rate * 15.0)), 0, 15))].label);
         return "LFO2 RATE  " + juce::String(0.07 * std::pow(20000.0 / 0.07, rate), 2) + " Hz";
+    }
+
+    if (std::strcmp(id, "delaytime") == 0) { // synced: SYNC and the note value it is locked to
+        if (paramValue("delaysync") >= 0.5f)
+            return "DLY TIME  SYNC  " + juce::String(TB303Processor::delayDivName(TB303Processor::delayDivIndex(paramValue("delaytime")))) + "  (SHIFT-CLICK FOR FREE TIME)";
+        if (auto *q = m_proc.params().getParameter("delaytime"))
+            return "DLY TIME  " + q->getText(q->getValue(), 16) + "  (SHIFT-CLICK TO SYNC)";
     }
 
     if (std::strcmp(id, "lforate") == 0) {
@@ -907,7 +1495,7 @@ juce::String HardwareView::paramText(const char *id) const
         if (paramValue("lfomode") >= 0.5f) {
             const int division = std::clamp(
                 int(std::lround(rate * 15.0)), 0, 15);
-            return "LFO RATE  " +
+            return "LFO RATE  SYNC  " +
                 juce::String(tb303::lfo::divisions[size_t(division)].label);
         }
 
@@ -915,6 +1503,12 @@ juce::String HardwareView::paramText(const char *id) const
         constexpr double maxHz = 20000.0;
         const double hz = minHz * std::pow(maxHz / minHz, rate);
         return "LFO RATE  " + juce::String(hz, 2) + " Hz";
+    }
+
+    if (std::strcmp(id, "subfinetune") == 0) {
+        // The value in semitones (the knob spans +-1, or +-18 with SUB SYNC on) and the hint for the semitone steps.
+        const float st = (paramValue("subfinetune") - 0.5f) * (paramValue("subsync") > 0.5f ? 36.0f : 2.0f);
+        return "SUB FINE  " + juce::String(st >= 0.0f ? "+" : "") + juce::String(st, 2) + " st    TIP: hold SHIFT and drag to move in whole semitones";
     }
 
     if (auto *p = m_proc.params().getParameter(id))
@@ -1159,9 +1753,20 @@ void HardwareView::drawElement(juce::Graphics &g, int index)
 				}
 				break;
 			}
+			if (skin::mc202 && id == "logo_dna" && m_dnaLogo.isValid()) {
+				const float splitX = box.getX() + 13.1f * box.getWidth() / 48.006f; // where the swirl ends and the lettering starts // MC-202: the swirl as it is, the lettering white, seen through a dot grid
+				{
+					juce::Graphics::ScopedSaveState keep(g);
+					g.reduceClipRegion(juce::Rectangle<float>(box.getX(), box.getY(), splitX - box.getX(), box.getHeight()).toNearestInt());
+					g.drawImageTransformed(skinned(m_dnaLogo), juce::AffineTransform::scale(box.getWidth() / float(m_dnaLogo.getWidth()), box.getHeight() / float(m_dnaLogo.getHeight()))
+					                                              .translated(box.getX(), box.getY()));
+				}
+				drawDotGridLogo(g, m_dnaLogo, box, 0.8f * box.getWidth() / 48.006f, splitX);
+				break;
+			}
 			const auto &img = id == "logo_dna" ? m_dnaLogo : id == "logo_tb303" ? m_dna303 : m_badge;
 			if (img.isValid())
-				g.drawImageTransformed(skinned(img), juce::AffineTransform::scale(box.getWidth() / float(img.getWidth()), box.getHeight() / float(img.getHeight()))
+				g.drawImageTransformed(skinned(img, &img == &m_badge), juce::AffineTransform::scale(box.getWidth() / float(img.getWidth()), box.getHeight() / float(img.getHeight()))
 				                                .translated(box.getX(), box.getY()));
 			break;
 		}
@@ -1193,7 +1798,57 @@ void HardwareView::renderStatic(juce::Graphics &g)
 			drawElement(g, i);
 	if (skin::gel) { // iridescent mylar on top, baby-blue gel under the keys
 		gel::mylar(g, {0.0f, 0.0f, panel::kWidth, 69.98f});
-		gel::gelPlate(g, {2.39f, 71.55f, 295.86f, 63.82f}, gel::babyBlue());
+		gel::gelPlate(g, {2.39f, 71.55f, 295.86f, 63.82f}, juce::Colour(0xfff3eaf0));
+	}
+
+	if (lemus::pixel::flipped()) { // INVERT ALL SKINS: a plain flat plate, no depth, no speckle
+		const juce::Rectangle<float> plateR(2.39f, 71.55f, 295.86f, 63.82f);
+		const juce::Colour flat = juce::Colour(skin::kSubpanel).interpolatedWith(juce::Colours::white, 0.6f);
+		g.setColour(flat);
+		g.fillRect(plateR);
+		g.setColour(flat.interpolatedWith(juce::Colours::black, 0.12f)); // a hairline only
+		g.drawRect(plateR.reduced(0.3f), 0.3f);
+	}
+	if (skin::real) { // the plate stands proud of the case: a lit top and left edge, a shadowed bottom and right
+		const juce::Rectangle<float> pl(2.39f, 71.55f, 295.86f, 63.82f);
+		g.setColour(juce::Colour(0x66ffffff));
+		g.drawLine(pl.getX(), pl.getY() + 0.12f, pl.getRight(), pl.getY() + 0.12f, 0.3f);
+		g.drawLine(pl.getX() + 0.12f, pl.getY(), pl.getX() + 0.12f, pl.getBottom(), 0.25f);
+		g.setColour(juce::Colour(0x88000000));
+		g.drawLine(pl.getX(), pl.getBottom() - 0.15f, pl.getRight(), pl.getBottom() - 0.15f, 0.35f);
+		g.drawLine(pl.getRight() - 0.15f, pl.getY(), pl.getRight() - 0.15f, pl.getBottom(), 0.3f);
+		g.setGradientFill(juce::ColourGradient(juce::Colour(0x70000000), 0, 68.0f, juce::Colour(0x00000000), 0, 71.3f, false)); // the shadow it casts up on the face
+		g.fillRect(pl.getX(), 66.5f, pl.getWidth(), 5.0f);
+	}
+	if (skin::waldo) { // a storybook page of smileys, calmed with a light wash so the print reads; an indigo comic-book plate
+		const juce::Rectangle<float> face(0.0f, 0.0f, panel::kWidth, 69.98f);
+		waldo::crowd(g, face, 232.0f, 66.0f);
+		g.setColour(waldo::paper().withAlpha(0.42f)); // a night-blue wash keeps the light print readable
+		g.fillRect(face);
+		const juce::Rectangle<float> plateR(2.39f, 71.55f, 295.86f, 63.82f);
+		g.setColour(waldo::indigo());
+		g.fillRect(plateR);
+		waldo::benday(g, plateR, juce::Colour(0xff656c79), 1.5f, 0.34f);
+		g.setColour(juce::Colour(0xff9aa1ae)); // the frame
+		g.drawRoundedRectangle(plateR.reduced(0.7f), 1.2f, 1.1f);
+		g.setColour(waldo::ink());
+		g.drawRoundedRectangle(plateR.reduced(0.2f), 1.4f, 0.6f);
+		g.drawRoundedRectangle(plateR.reduced(1.4f), 1.0f, 0.35f);
+	}
+
+	if (skin::ghibli) { // a painted sky and meadow with little dogs; a warm terracotta plate with a cream frame
+		const juce::Rectangle<float> face(0.0f, 0.0f, panel::kWidth, 69.98f);
+		ghibli::scene(g, face);
+		g.setColour(juce::Colour(0xfff6fbe8).withAlpha(0.4f)); // a light wash so the print reads
+		g.fillRect(face);
+		const juce::Rectangle<float> plateR(2.39f, 71.55f, 295.86f, 63.82f);
+		g.setColour(juce::Colour(0xff99ad8c)); // a soft sage, sampled from the reference swatch
+		g.fillRect(plateR);
+		g.setColour(juce::Colour(0xff8fa482));
+		g.setColour(juce::Colour(0xffdbe6cf));
+		g.drawRoundedRectangle(plateR.reduced(0.7f), 1.4f, 1.0f);
+		g.setColour(juce::Colour(0xff3a4a30));
+		g.drawRoundedRectangle(plateR.reduced(0.2f), 1.5f, 0.5f);
 	}
 
 	// Satin sheen and grain on the upper surfaces, a cooler sheen on the sub-panel.
@@ -1224,11 +1879,69 @@ void HardwareView::renderStatic(juce::Graphics &g)
 		}
 	}
 
+	auto drawStars = [&] { if ((lemus::pixel::skinIndex() == 2 || lemus::pixel::skinIndex() == 6) && !lemus::pixel::flipped()) { // MIDNIGHT and COTTON CANDY: a scatter of tiny white stars across the dark face (fixed positions, drawn over the face fill, under the print)
+		unsigned seed = 20241216u;
+		auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return float((seed >> 8) & 0xffff) / 65535.0f; };
+		for (int i = 0; i < 90; ++i) {
+			const float x = 2.0f + rnd() * (panel::kWidth - 4.0f), y = 1.5f + rnd() * 67.0f, r = 0.24f + rnd() * 0.24f, a = 0.7f + rnd() * 0.3f;
+			if (lemus::pixel::skinIndex() == 6) { // on the pale COTTON CANDY face a soft violet halo makes the white star read
+				g.setColour(juce::Colour(0xff7a4aa8).withAlpha(0.28f));
+				g.fillEllipse(x - r * 1.9f, y - r * 1.9f, r * 3.8f, r * 3.8f);
+			}
+			g.setColour(juce::Colours::white.withAlpha(a));
+			g.fillEllipse(x - r, y - r, r * 2, r * 2);
+			if (r > 0.38f) { // the brightest few get a faint cross
+				g.setColour(juce::Colours::white.withAlpha(a * 0.4f));
+				g.fillRect(x - r * 2.2f, y - 0.04f, r * 4.4f, 0.08f);
+				g.fillRect(x - 0.04f, y - r * 2.2f, 0.08f, r * 4.4f);
+			}
+		}
+	} };
 	// Print, in layer order.
-	for (PType t : {PType::Fill, PType::Outline, PType::Line, PType::LabelBox, PType::OutlineBox, PType::Text, PType::Symbol, PType::Logo})
+	// The lit edge along the foot of the keys (the fine lines between the keys are drawn live: see drawKeyGaps).
+	const int bandIndex = findElement("fill_pattern_band");
+	auto drawKeyLines = [&] {
+		if (const int ref = findElement("lower_div_down_up"); ref >= 0) {
+			g.setColour(col(skin::elementColour(el(ref))));
+			const float kx0 = 74.31f;
+			constexpr float bottom = 119.6f;
+			{ // the lit edge along the foot of the keys, just above the band, as on the real keys
+				g.setColour(juce::Colours::white.withAlpha(0.4f));
+				g.fillRect(kx0 - 8.0f, bottom - 0.9f, 16.39f * 8.0f - 0.8f, 0.3f);
+			}
+		}
+	};
+	for (PType t : {PType::Fill, PType::Outline, PType::Line, PType::LabelBox, PType::OutlineBox, PType::Text, PType::Symbol, PType::Logo}) {
+		if (skin::mc202 && t == PType::Fill) { // MC-202: the small mod knobs sit on a slightly darker inset plate, a section of their own above the switch row
+			g.setColour(juce::Colour(0xff6a6c6f));
+			g.fillRoundedRectangle(212.6f, 0.5f, 86.8f, 25.8f, 1.2f);
+			g.setColour(juce::Colours::black.withAlpha(0.18f)); // a faint shade along its top edge: it is set into the panel
+			g.fillRect(213.8f, 0.5f, 84.4f, 0.25f);
+			g.setColour(juce::Colours::white.withAlpha(0.10f));
+			g.fillRect(213.8f, 26.05f, 84.4f, 0.25f);
+		}
+		if (skin::mc202 && t == PType::Fill) { // MC-202: the boxes round the button groups are a light grey
+			g.setColour(juce::Colour(skin::kLightBoxFill));
+			for (const auto &b : skin::kLightBoxes)
+				g.fillRoundedRectangle(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, 1.0f);
+			for (const auto &b : skin::kLightBoxes) { // a fine lit top edge and a faint shade along the foot: the boxes sit just proud of the plate
+				g.setColour(juce::Colours::white.withAlpha(0.32f));
+				g.fillRect(b.x0 + 0.9f, b.y0 + 0.15f, b.x1 - b.x0 - 1.8f, 0.22f);
+				g.setColour(juce::Colours::black.withAlpha(0.16f));
+				g.fillRect(b.x0 + 0.9f, b.y1 - 0.37f, b.x1 - b.x0 - 1.8f, 0.22f);
+			}
+		}
 		for (int i = 0; i < kElementCount; ++i)
-			if (el(i).type == t)
+			if (el(i).type == t) {
+				if (t == PType::Fill && i == bandIndex)
+					drawKeyLines();
+				if (skin::mc202 && std::strcmp(el(i).id, "fill_patt_section_band") == 0)
+					continue; // MC-202: no dark band behind PATT. SECTION, the plate shows through
 				drawElement(g, i);
+			}
+		if (t == PType::Fill)
+			drawStars();
+	}
 	drawPatternButton(g, kRandomX, m_hover.kind == HitKind::Random, m_drag.kind == HitKind::Random, 0xffdc2018u, juce::String(), kRandomX); // its label is the panel's own
 	drawPatternButton(g, kWildX, m_hover.kind == HitKind::RandomWild, m_drag.kind == HitKind::RandomWild, 0xffe08a14u, "WILD", kWildX);
 	drawPatternButton(g, kSafeX, m_hover.kind == HitKind::RandomSafe, m_drag.kind == HitKind::RandomSafe, 0xff2f8f4eu, "SAFE", kSafeX);
@@ -1250,9 +1963,15 @@ void HardwareView::renderStatic(juce::Graphics &g)
         std::strcmp(k.param, "subwavemorph") == 0 ||
         std::strcmp(k.param, "subfinetune") == 0 ||
             std::strcmp(k.param, "overdrive") == 0 ||
+            std::strcmp(k.param, "unispread") == 0 ||
+            std::strcmp(k.param, "stereospread") == 0 ||
             std::strcmp(k.param, "fmwavemorph") == 0 ||
             std::strcmp(k.param, "vcarelease") == 0 ||
             std::strcmp(k.param, "mutate") == 0 ||
+            std::strcmp(k.param, "userlevel") == 0 ||
+            std::strcmp(k.param, "delaytime") == 0 ||
+            std::strcmp(k.param, "delayfeedback") == 0 ||
+            std::strcmp(k.param, "delaymix") == 0 ||
             std::strcmp(k.param, "lforate") == 0 ||
 
             std::strcmp(k.param, "lfodepth") == 0 ||
@@ -1262,14 +1981,16 @@ void HardwareView::renderStatic(juce::Graphics &g)
         std::strcmp(k.param, "auxfilter") == 0 ||
         std::strcmp(k.param, "auxvca") == 0 ||
         std::strcmp(k.param, "pitchenv") == 0 ||
+        std::strcmp(k.param, "subpitchenv") == 0 ||
         std::strcmp(k.param, "vcaattack") == 0 ||
         std::strcmp(k.param, "vcfattack") == 0 ||
         std::strcmp(k.param, "lfo2rate") == 0 ||
         std::strcmp(k.param, "lfo2depth") == 0;
+		const float tickSpan = skin::real ? 120.0f : 150.0f;
 		g.setColour(col(skin::kText));
         if (large && std::strcmp(k.param, "volume") != 0 && std::strcmp(k.param, "tempo") != 0) {
             for (int i = 0; i <= 20; ++i) {
-                const float a = juce::degreesToRadians(-150.0f + 15.0f * i);
+                const float a = juce::degreesToRadians(-tickSpan + (tickSpan / 10.0f) * i); // DNA REAL: the photo knob turns about 240 degrees, so the scale stops where it does
                 const bool longTick = i % 2 == 0;
                 const float r0 = 12.8f, r1 = longTick ? 14.83f : 13.72f;
                 juce::Line<float> l(c.x + r0 * std::sin(a), c.y - r0 * std::cos(a), c.x + r1 * std::sin(a), c.y - r1 * std::cos(a));
@@ -1279,7 +2000,7 @@ void HardwareView::renderStatic(juce::Graphics &g)
 			for (int i = 0; i <= 10; ++i) {
 				if (i == 5)
 					continue; // the square marker
-				const float a = juce::degreesToRadians(-150.0f + 30.0f * i);
+				const float a = juce::degreesToRadians(-tickSpan + (tickSpan / 5.0f) * i);
 				const float r0 = 8.66f, r1 = 10.41f;
 				juce::Line<float> l(c.x + r0 * std::sin(a), c.y - r0 * std::cos(a), c.x + r1 * std::sin(a), c.y - r1 * std::cos(a));
 				g.drawLine(l, 0.4f);
@@ -1308,12 +2029,26 @@ void HardwareView::renderStatic(juce::Graphics &g)
 	for (const auto &l : m_leds) {
 		const Element &e = el(l.element);
 		const auto c = centreOf(e);
+		if (skin::real)
+			continue; // no collar or ring behind the real skin's LEDs
 		g.setColour(juce::Colours::black.withAlpha(0.55f));
 		g.fillEllipse(c.x - 1.75f, c.y - 1.75f, 3.5f, 3.5f);
 	}
 }
 
 // ====================================================================== live parts
+
+// The colour of a knob meant to stay in the background: a lighter grey on a grey panel, a darker grey on a black one.
+static uint32_t quietKnobFace()
+{
+	if (lemus::pixel::flipped()) return 0xff3a3b3eu; // INVERT ALL SKINS: dark grey knobs on a light background
+	const juce::Colour bg = col(skin::kCase);
+	return bg.interpolatedWith(juce::Colours::white, bg.getBrightness() > 0.3f ? 0.22f : 0.07f).getARGB();
+}
+
+bool HardwareView::isBarKnob(const Knob &k) { return std::strcmp(k.param, "unispread") == 0 || std::strcmp(k.param, "stereospread") == 0; }
+
+static bool gQuietKnob = false; // set while a knob that should stay in the background is drawn (USER LVL, the bar's SPREAD knobs)
 
 void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hover)
 {
@@ -1332,9 +2067,15 @@ void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hove
         std::strcmp(k.param, "subwavemorph") == 0 ||
         std::strcmp(k.param, "subfinetune") == 0 ||
         std::strcmp(k.param, "overdrive") == 0 ||
+        std::strcmp(k.param, "unispread") == 0 ||
+        std::strcmp(k.param, "stereospread") == 0 ||
         std::strcmp(k.param, "fmwavemorph") == 0 ||
         std::strcmp(k.param, "vcarelease") == 0 ||
         std::strcmp(k.param, "mutate") == 0 ||
+        std::strcmp(k.param, "userlevel") == 0 ||
+        std::strcmp(k.param, "delaytime") == 0 ||
+        std::strcmp(k.param, "delayfeedback") == 0 ||
+        std::strcmp(k.param, "delaymix") == 0 ||
         std::strcmp(k.param, "lforate") == 0 ||
 
         std::strcmp(k.param, "lfodepth") == 0 ||
@@ -1344,6 +2085,7 @@ void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hove
         std::strcmp(k.param, "auxfilter") == 0 ||
         std::strcmp(k.param, "auxvca") == 0 ||
         std::strcmp(k.param, "pitchenv") == 0 ||
+        std::strcmp(k.param, "subpitchenv") == 0 ||
         std::strcmp(k.param, "vcaattack") == 0 ||
         std::strcmp(k.param, "vcfattack") == 0 ||
         std::strcmp(k.param, "lfo2rate") == 0 ||
@@ -1358,6 +2100,8 @@ void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hove
 	// The six tone knobs: the white rim (keyline and printed scale) turns through the rainbow with the
 	// knob's value once it is moved off its default, and is plain white until then.
 	juce::Colour rim = col(skin::kText);
+	if (gQuietKnob)
+		rim = rim.interpolatedWith(col(skin::kCase), 0.72f); // the keyline sinks into the panel
 	const bool mainSix = large && (std::strcmp(k.param, "tuning") == 0 || std::strcmp(k.param, "cutoff") == 0 || std::strcmp(k.param, "resonance") == 0 ||
 	                               std::strcmp(k.param, "envmod") == 0 || std::strcmp(k.param, "decay") == 0 || std::strcmp(k.param, "accent") == 0);
 	if (mainSix) {
@@ -1367,10 +2111,11 @@ void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hove
 		}
 	}
 	// Printed scale: white ticks around the six tone knobs, and a fine ring around TEMPO.
+	const float tickSpan = skin::real ? 120.0f : 150.0f;
 	g.setColour(rim);
 	if (large && std::strcmp(k.param, "volume") != 0 && std::strcmp(k.param, "tempo") != 0) {
 		for (int i = 0; i <= 20; ++i) {
-			const float a = juce::degreesToRadians(-150.0f + 15.0f * i);
+			const float a = juce::degreesToRadians(-tickSpan + (tickSpan / 10.0f) * i); // DNA REAL: the photo knob turns about 240 degrees, so the scale stops where it does
 			const bool longTick = i % 2 == 0;
 			const float r0 = mainSix ? 12.8f : 12.7f, r1 = mainSix ? (longTick ? 14.83f : 13.72f) : (longTick ? 13.3f : 13.05f);
 			juce::Line<float> l(c.x + r0 * std::sin(a), c.y - r0 * std::cos(a), c.x + r1 * std::sin(a), c.y - r1 * std::cos(a));
@@ -1380,7 +2125,7 @@ void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hove
 		for (int i = 0; i <= 10; ++i) {
 			if (i == 5)
 				continue; // the square marker
-			const float a = juce::degreesToRadians(-150.0f + 30.0f * i);
+			const float a = juce::degreesToRadians(-tickSpan + (tickSpan / 5.0f) * i);
 			const float r0 = 8.66f, r1 = 10.41f;
 			juce::Line<float> l(c.x + r0 * std::sin(a), c.y - r0 * std::cos(a), c.x + r1 * std::sin(a), c.y - r1 * std::cos(a));
 			g.drawLine(l, 0.4f);
@@ -1388,20 +2133,43 @@ void HardwareView::drawKnob(juce::Graphics &g, const Knob &k, float v, bool hove
 	}
 
 	// Flat black disc with a white keyline: the poster-cut silhouette of the knob.
-	if (skin::gel) {
+	if (skin::real) {
+		realknobs::shadow(g, c.x, c.y, rDisc * 1.04f);
+		realknobs::knob(g, c.x, c.y, rDisc * 1.04f, v);
+	} else if (skin::gel) {
 		gel::gelDisc(g, c.x, c.y, rDisc, gel::babyBlue(), 0.3f);
+	} else if (skin::mc202 || skin::ghibli) { // MC-202 (and LHASA): a flat matte dark cap, crisp edge, no gloss or shading
+		g.setColour(juce::Colour(0xff151618));
+		g.fillEllipse(c.x - rDisc, c.y - rDisc, 2 * rDisc, 2 * rDisc);
 	} else {
-		g.setColour(col(skin::kKnobFace));
+		g.setColour(skin::ghibli ? juce::Colour(0xff7f9470) : col(skin::kKnobFace)); // LHASA: the knobs take the frame's sage green
 		g.fillEllipse(c.x - rDisc, c.y - rDisc, 2 * rDisc, 2 * rDisc);
 		g.setColour(rim);
 		g.drawEllipse(c.x - rDisc, c.y - rDisc, 2 * rDisc, 2 * rDisc, mainSix ? 0.55f : 0.4f);
 		drawKnobGloss(g, c.x, c.y, rDisc, angle, v, juce::jmax(0.3f, rDisc * 0.06f));
 	}
+	if ((skin::mc202 || skin::ghibli) && !skin::real) { // MC-202 (and LHASA): the pointer is a short line from the middle out to the edge of the cap, orange on the big knobs, green on the small
+		const bool modOr = std::strcmp(k.param, "vcaattack") == 0 || std::strcmp(k.param, "vcfattack") == 0 ||
+		                   std::strcmp(k.param, "lfo2rate") == 0 || std::strcmp(k.param, "lfo2depth") == 0;
+		juce::Colour lc = skin::ghibli ? juce::Colour(0xffe8704a) : (large || modOr) ? juce::Colour(0xffeeaa3a) : juce::Colour(0xff6fe0a2);
+		if (gQuietKnob)
+			lc = lc.interpolatedWith(col(skin::kCase), 0.6f);
+		const float r0 = rDisc * 0.22f, r1 = rDisc * 0.97f; // bold pointer, out to the very edge of the cap
+		g.setColour(lc);
+		g.drawLine(c.x + r0 * std::sin(angle), c.y - r0 * std::cos(angle), c.x + r1 * std::sin(angle), c.y - r1 * std::cos(angle), juce::jmax(0.5f, rDisc * (large ? 0.13f : 0.15f)));
+	}
 	// Position shown by one small orange dot, set in from the rim.
-	{
+	if (!skin::real && !skin::mc202 && !skin::ghibli) {
 		const float dr = rDisc * (large ? 0.125f : 0.17f);
 		const float dd = rDisc * 0.68f;
-		g.setColour(skin::gel ? juce::Colours::white : col(skin::kOrange));
+		// MC-202: the big knobs carry an orange dot, the small ones a green one; of the small MOD knobs, those that act on the filter,
+		// the amplifier and the LFO are orange and the pitch ones green, by what they act on.
+		const bool modOrange = std::strcmp(k.param, "vcaattack") == 0 || std::strcmp(k.param, "vcfattack") == 0 ||
+		                       std::strcmp(k.param, "lfo2rate") == 0 || std::strcmp(k.param, "lfo2depth") == 0;
+		auto dotCol = skin::gel ? juce::Colours::white : skin::mc202 ? ((large || modOrange) ? juce::Colour(0xffe8941c) : juce::Colour(0xff4fd08c)) : col(skin::kOrange);
+		if (gQuietKnob)
+			dotCol = dotCol.interpolatedWith(col(skin::kCase), 0.6f);
+		g.setColour(dotCol);
 		g.fillEllipse(c.x + dd * std::sin(angle) - dr, c.y - dd * std::cos(angle) - dr, 2 * dr, 2 * dr);
 	}
 	if (hover) {
@@ -1417,16 +2185,19 @@ void HardwareView::drawSwitch(juce::Graphics &g, const Switch &s, int pos, bool 
 	const float rBase = e.extra * 0.5f;
 	const float angle = juce::degreesToRadians(s.detentsDeg[size_t(juce::jlimit(0, int(s.detentsDeg.size()) - 1, pos))]);
 	// Flat black disc, white keyline and a plain white pointer line, matching the tone knobs.
-	if (skin::gel) {
+	if (skin::real) {
+		realknobs::shadow(g, c.x, c.y, rBase * 1.04f);
+		realknobs::selector(g, c.x, c.y, rBase * 1.04f, juce::radiansToDegrees(angle));
+	} else if (skin::gel) {
 		gel::gelDisc(g, c.x, c.y, rBase, gel::babyBlue(), 0.3f);
 	} else {
-		g.setColour(col(skin::kKnobFace));
+		g.setColour(skin::ghibli ? juce::Colour(0xff151618) : col(skin::kKnobFace));
 		g.fillEllipse(c.x - rBase, c.y - rBase, 2 * rBase, 2 * rBase);
 		g.setColour(col(skin::kText));
 		g.drawEllipse(c.x - rBase, c.y - rBase, 2 * rBase, 2 * rBase, 0.4f);
 		drawKnobGloss(g, c.x, c.y, rBase, angle, 0.5f, juce::jmax(0.25f, rBase * 0.045f));
 	}
-	{
+	if (!skin::real) {
 		const float dr = rBase * 0.125f, dd = rBase * 0.68f;
 		g.setColour(skin::gel ? juce::Colours::white : col(skin::kOrange));
 		g.fillEllipse(c.x + dd * std::sin(angle) - dr, c.y - dd * std::cos(angle) - dr, 2 * dr, 2 * dr);
@@ -1448,21 +2219,61 @@ void HardwareView::drawKey(juce::Graphics &g, const Key &k, bool down)
 	// Flat black caps: naturals carry a grey keyline, sharps a white one, as on the grey plate.
 	const bool sharpKey = juce::String(e.label).containsChar('#');
 	const auto edge = sharpKey ? col(skin::darkPlate ? 0xff000000u : 0xffffffffu) : juce::Colour(skin::kPlateEdge);
+	if (skin::real) { // glossy black caps with a bevel and a soft shadow
+		realart::keyCap(g, cap, sharpKey, down, 0.5f);
+		return;
+	}
+	if (skin::acid) { // neon-green keys on the black plate
+		g.setColour(sharpKey ? juce::Colour(0xff000000) : juce::Colour(0xff000000));
+		g.fillRoundedRectangle(cap, 0.5f);
+		g.setColour(juce::Colour(0xff7dff2e).withAlpha(down ? 1.0f : sharpKey ? 0.55f : 0.85f));
+		g.drawRoundedRectangle(cap.reduced(0.12f), 0.5f, 0.28f);
+		if (down) { g.setColour(juce::Colour(0xff7dff2e).withAlpha(0.35f)); g.fillRoundedRectangle(cap, 0.5f); }
+		return;
+	}
+	if (skin::waldo) { // cartoon keys: fat dark outline, flat colour, a white gloss; blue on the indigo plate
+		const juce::Colour fill = sharpKey ? juce::Colour(0xff0a0f2c) : juce::Colour(0xfffaf5e4);
+		g.setColour(fill);
+		g.fillRoundedRectangle(cap, 0.9f);
+		g.setColour(sharpKey ? waldo::electric() : waldo::ink());
+		g.drawRoundedRectangle(cap.reduced(0.12f), 0.9f, 0.34f);
+		g.setColour((sharpKey ? juce::Colours::white : waldo::electric()).withAlpha(down ? 0.0f : sharpKey ? 0.25f : 0.55f));
+		g.fillRoundedRectangle(cap.getX() + 0.35f, cap.getY() + 0.4f, cap.getWidth() * 0.22f, cap.getHeight() * 0.55f, 0.3f);
+		if (down) { g.setColour(waldo::yellow().withAlpha(0.5f)); g.fillRoundedRectangle(cap, 0.9f); }
+		return;
+	}
+	if (skin::ghibli) { // soft cream keys, brown outline; the sharps are deep brown
+		g.setColour(sharpKey ? juce::Colour(0xff2a2d31) : juce::Colour(0xffe4f2fc));
+		g.fillRoundedRectangle(cap, 0.8f);
+		g.setColour(sharpKey ? juce::Colour(0xff55595e) : juce::Colour(0xff8c8f93));
+		g.drawRoundedRectangle(cap.reduced(0.12f), 0.8f, 0.3f);
+		g.setColour(juce::Colours::white.withAlpha(down ? 0.0f : 0.55f));
+		g.fillRoundedRectangle(cap.getX() + 0.35f, cap.getY() + 0.4f, cap.getWidth() * 0.2f, cap.getHeight() * 0.5f, 0.3f);
+		if (down) { g.setColour(juce::Colour(0xff7fb069).withAlpha(0.5f)); g.fillRoundedRectangle(cap, 0.8f); }
+		return;
+	}
 	if (skin::gel) { // white, with a soft glitter
 		gel::glitterCap(g, cap, 0.45f, 0.3f, down);
-		g.setColour(juce::Colour(0xff7fb0dc).withAlpha(down ? 0.6f : 0.9f));
+		g.setColour(juce::Colour(0xff4f8fc8).withAlpha(down ? 0.6f : 0.9f));
 		g.drawRoundedRectangle(cap.reduced(0.1f), 0.4f, 0.22f);
 		return;
 	}
-	g.setColour(col(down ? skin::kKeyCapFaceLo : skin::kKeyCapFace));
+	juce::Colour capFace = col(down ? skin::kKeyCapFaceLo : skin::kKeyCapFace);
+	if (skin::mc202) { // MC-202: white caps on the white keys, black on the sharps, pale blue on the function buttons
+		const juce::String id(e.id);
+		const bool note = id.startsWithIgnoreCase("key_") && juce::String("C D E F G A B C2 Cs Ds Fs Gs As").contains(id.substring(4)) && id.length() <= 6;
+		if (note)
+			capFace = sharpKey ? juce::Colour(down ? 0xff000000u : 0xff111113u) : juce::Colour(down ? 0xffc2c8cd : 0xffdde1e4u);
+	}
+	g.setColour(capFace);
 	g.fillRoundedRectangle(cap, 0.45f);
 	g.setColour(down ? edge.withAlpha(0.55f) : edge);
 	g.drawRoundedRectangle(cap.reduced(0.14f), 0.4f, 0.25f);
 	// The small highlight: one thin light line down the right of the cap, a little dimmer while pressed.
 	{
 		const float hx = cap.getRight() - juce::jmax(0.9f, cap.getWidth() * 0.14f);
-		g.setColour(juce::Colour(0xffd2d2d2).withAlpha(down ? 0.35f : 0.8f));
-		g.fillRect(hx, cap.getY() + cap.getHeight() * 0.08f, cap.getWidth() > 6.0f ? 0.3f : 0.24f, cap.getHeight() * 0.72f);
+		g.setColour(juce::Colour(0xffc8c8c8).withAlpha(down ? 0.5f : 1.0f)); // the original grey, but thicker, longer and fully solid so the fine line reads
+		g.fillRect(hx, cap.getY() + cap.getHeight() * 0.07f, cap.getWidth() > 6.0f ? 0.5f : 0.4f, cap.getHeight() * 0.78f);
 	}
 }
 
@@ -1471,6 +2282,10 @@ void HardwareView::drawRandomButton(juce::Graphics &g)
 	// A small red button with the same thin light highlight as the keys.
 	const bool hover = m_hover.kind == HitKind::Random, pressed = m_drag.kind == HitKind::Random;
 	const float r = 2.3f, cx = kRandomX, cy = kRandomY + (pressed ? 0.15f : 0.0f);
+	if (skin::real) {
+		realart::dome(g, cx, cy, r, juce::Colour(pressed ? 0xff9c1010 : hover ? 0xffff3a30 : 0xffdc2018), pressed);
+		return;
+	}
 	g.setColour(juce::Colour(0xff6a6a6a));
 	g.fillEllipse(cx - r - 0.35f, cy - r - 0.35f, 2 * (r + 0.35f), 2 * (r + 0.35f));
 	g.setColour(juce::Colour(pressed ? 0xff9c1010 : hover ? 0xffff3a30 : 0xffdc2018));
@@ -1485,17 +2300,37 @@ void HardwareView::drawPatternButton(juce::Graphics &g, float cx, bool hover, bo
 {
 	// A little brother of the RANDOM button: same outline and highlight, its own colour, its label below.
 	const float r = 2.0f, cy = (cyIn >= 0.0f ? cyIn : kRandomY) + (pressed ? 0.15f : 0.0f);
-	g.setColour(juce::Colour(0xff6a6a6a));
-	g.fillEllipse(cx - r - 0.3f, cy - r - 0.3f, 2 * (r + 0.3f), 2 * (r + 0.3f));
+	if (!skin::real) {
+		g.setColour(juce::Colour(0xff6a6a6a));
+		g.fillEllipse(cx - r - 0.3f, cy - r - 0.3f, 2 * (r + 0.3f), 2 * (r + 0.3f));
+	}
 	const juce::Colour c(colour);
-	g.setColour(pressed ? c.darker(0.35f) : hover ? c.brighter(0.25f) : c);
-	g.fillEllipse(cx - r, cy - r, 2 * r, 2 * r);
-	juce::Path hl;
-	hl.addCentredArc(cx, cy, r * 0.68f, r * 0.68f, 0.0f, 0.35f, 1.25f, true);
-	g.setColour(juce::Colours::white.withAlpha(pressed ? 0.3f : 0.7f));
-	g.strokePath(hl, juce::PathStrokeType(0.24f));
+	if (skin::real) {
+		realart::dome(g, cx, cy, r, pressed ? c.darker(0.2f) : hover ? c.brighter(0.25f) : c, pressed);
+	} else {
+		g.setColour(pressed ? c.darker(0.2f) : hover ? c.brighter(0.25f) : c); // pressed used to be darker(0.35)
+		g.fillEllipse(cx - r, cy - r, 2 * r, 2 * r);
+		if (!lemus::pixel::flipped()) { // INVERT ALL SKINS: no highlight on the buttons
+			juce::Path hl;
+			hl.addCentredArc(cx, cy, r * 0.68f, r * 0.68f, 0.0f, 0.35f, 1.25f, true);
+			g.setColour(juce::Colours::white.withAlpha(pressed ? 0.3f : 0.7f));
+			g.strokePath(hl, juce::PathStrokeType(0.24f));
+		}
+	}
 	if (label.isNotEmpty())
 		drawLegendPath(g, label, {labelX - 4.2f, (cyIn >= 0.0f ? cyIn + 3.4f : 65.9f), 8.4f, 1.1f}, legendFont(PFont::HelvMedium, 1.485f), col(skin::kText), false);
+}
+
+bool HardwareView::ledOnSharpBand(juce::Point<float> c) const
+{
+	for (const auto &k : m_keys) {
+		if (!juce::String(el(k.element).label).containsChar('#'))
+			continue;
+		const auto b = boxOf(el(k.element));
+		if (c.x >= b.getX() - 0.5f && c.x <= b.getRight() + 0.5f && c.y < b.getY() + 1.0f && c.y > b.getY() - 6.0f)
+			return true;
+	}
+	return false;
 }
 
 void HardwareView::drawLed(juce::Graphics &g, const Led &l, float level)
@@ -1504,6 +2339,10 @@ void HardwareView::drawLed(juce::Graphics &g, const Led &l, float level)
 	const auto c = centreOf(e);
 	const float r = 1.5f;
 	level = juce::jlimit(0.0f, 1.0f, level);
+	if (skin::real) {
+		realart::led(g, c.x, c.y, r * 1.01f, level);
+		return;
+	}
 	// Flat indicator: a plain lens, bright when on, dark red when off. No glow or specular.
 	const juce::Colour unlit = col(c_led_unlit), lit = col(c_led_lit);
 	const juce::Colour body = level > 0.02f ? lit : unlit;
@@ -1517,7 +2356,7 @@ void HardwareView::drawWaveformSwitch(juce::Graphics &g, int position)
 {
 	// The same slide switch as the row below it: SAW, SUB (the sub-oscillator alone) or SQR, with
 	// the printed WAVEFORM name under it (the old glyphs and pointer are not drawn any more).
-	const juce::Rectangle<float> slot(28.5f, 0.4f, 14.0f, 3.0f);
+	const juce::Rectangle<float> slot(28.15f, 0.4f, 11.0f, 3.0f);
 	drawSlideSlot(g, slot);
 	drawSlideHandle(g, slot, position, 3);
 	const int count = 3;
@@ -1554,10 +2393,10 @@ void HardwareView::drawVelocityDestinationSwitch(juce::Graphics &g, int position
 
 void HardwareView::drawFilterModeSwitch(juce::Graphics &g, int position)
 {
-	const juce::Rectangle<float> slot(83.8f, 34.0f, 13.5f, 3.0f);
+	const juce::Rectangle<float> slot(83.8f, 34.0f, 16.0f, 3.0f);
 	drawSlideSlot(g, slot);
-	drawSlideHandle(g, slot, position, 3);
-	drawSlideDetents(g, slot, {"LP", "BP", "SEM"}, kSlideDetentCap, col(skin::kText));
+	drawSlideHandle(g, slot, position, 4);
+	drawSlideDetents(g, slot, {"LP", "BP", "SEM", "HP"}, kSlideDetentCap, col(skin::kText));
 	drawSlideName(g, slot, "FILTER MODE");
 }
 
@@ -1610,7 +2449,7 @@ void HardwareView::drawLfo2DestinationSwitch(juce::Graphics &g, int position)
 void HardwareView::drawLfo2WaveSwitch(juce::Graphics &g, int position)
 {
 	position = juce::jlimit(0, 5, position);
-	const juce::Rectangle<float> slot(265.8f, 34.0f, 13.5f, 3.0f);
+	const juce::Rectangle<float> slot(264.75f, 34.0f, 15.6f, 3.0f); // 2.1 mm longer than the other sliders: the six glyphs spread out
 	drawSlideSlot(g, slot);
 	drawSlideHandle(g, slot, position, 6);
 
@@ -1689,7 +2528,7 @@ void HardwareView::drawLfo2ModeSwitch(juce::Graphics &g, int position)
 void HardwareView::drawLfoWaveSwitch(juce::Graphics &g, int position)
 {
 	position = juce::jlimit(0, 5, position);
-	const juce::Rectangle<float> slot(211.2f, 34.0f, 13.5f, 3.0f);
+	const juce::Rectangle<float> slot(210.15f, 34.0f, 15.6f, 3.0f); // 2.1 mm longer than the other sliders: the six glyphs spread out
 	drawSlideSlot(g, slot);
 	drawSlideHandle(g, slot, position, 6);
 
@@ -1776,11 +2615,40 @@ void HardwareView::drawSubOctaveSwitch(juce::Graphics &g, int position)
 
 void HardwareView::drawDroneSwitch(juce::Graphics &g, bool on)
 {
-	const juce::Rectangle<float> slot(9.7f, 34.0f, 13.5f, 3.0f);
+	const juce::Rectangle<float> slot(284.0f, 34.0f, 13.5f, 3.0f); // beside ATK DEST
 	drawSlideSlot(g, slot);
 	drawSlideHandle(g, slot, on ? 1 : 0, 2);
 	drawSlideDetents(g, slot, {"OFF", "ON"}, 1.35f, col(skin::kText), on ? 1 : -1, col(skin::kOrange));
 	drawSlideName(g, slot, "DRONE");
+}
+
+// SID: the main oscillator becomes a C64 SID-style one (SAW and SQR positions); the SUB stays analog.
+void HardwareView::drawSidSwitch(juce::Graphics &g, bool on)
+{
+	// Laid out exactly like the WAVEFORM switch beside it: the OFF / ON names under the slot, the printed
+	// SID name under them, all in the same print.
+	const juce::Rectangle<float> slot(46.3f, 0.4f, 11.0f, 3.0f);
+	drawSlideSlot(g, slot);
+	drawSlideHandle(g, slot, on ? 1 : 0, 2);
+	const char *const names[2] = {"OFF", "ON"};
+	const float boxW = 4.0f;
+	for (int i = 0; i < 2; ++i) {
+		const float cx = slideDetentCentre(slot, i, 2);
+		drawLegendPath(g, names[i], {cx - 0.5f * boxW, slot.getBottom() + 0.45f, boxW, 1.4f},
+		               legendFont(PFont::HelvMedium, 1.2f), col(skin::kText), false);
+	}
+	drawLegendPath(g, "SID", {slot.getX(), 5.42f, slot.getWidth(), 1.75f}, legendFont(PFont::HelvMedium, 1.75f), col(skin::kText), false);
+}
+
+// USER WAVE: the main oscillator plays the user's wavetable (dropped in the MODS drawer). Left of the WAVEFORM switch, laid out like SID.
+void HardwareView::drawUserWaveSwitch(juce::Graphics &g, bool on)
+{
+	// In the switch row, where DRONE used to be, laid out like the others there: OFF / ON over the slot, the name over them.
+	const juce::Rectangle<float> slot(9.7f, 34.0f, 13.5f, 3.0f);
+	drawSlideSlot(g, slot);
+	drawSlideHandle(g, slot, on ? 1 : 0, 2);
+	drawSlideDetents(g, slot, {"OFF", "ON"}, 1.35f, col(skin::kText), on ? 1 : -1, col(skin::kOrange));
+	drawSlideName(g, slot, "USER WAVE");
 }
 
 // FILTER TYPE: 303 (the original diode ladder), OTA or MOG. It sits in the corner where the white
@@ -1788,42 +2656,42 @@ void HardwareView::drawDroneSwitch(juce::Graphics &g, bool on)
 // that stays obvious on every skin.
 void HardwareView::drawFilterTypeSwitch(juce::Graphics &g, int position)
 {
-	const juce::Colour red(0xffff3b2a);
+	const juce::Colour red(skin::mc202 ? 0xff8fc1ea : 0xffff3b2a); // MC-202: blue in place of red
 	g.saveState();
 	g.addTransform(juce::AffineTransform::translation(-17.75f, -32.85f).scaled(0.84f).translated(67.5f, 20.3f));
 	const juce::Rectangle<float> slot(11.0f, 34.0f, 13.5f, 3.0f);
 	drawSlideSlot(g, slot);
 	drawSlideHandle(g, slot, position, 3);
 	drawSlideDetents(g, slot, {"303", "OTA", "MOG"}, 1.45f, col(skin::kText), position, red);
-	drawSlideName(g, slot, "FILTER", col(skin::kOrange));
+	drawSlideName(g, slot, "FILTER", skin::mc202 ? juce::Colour(0xffe8941c) : col(skin::kOrange));
 	g.restoreState();
 }
 
 // VOICES: MONO (the one 303 voice) or POLY (four voices from MIDI). Just above the FILTER switch.
 void HardwareView::drawVoicesSwitch(juce::Graphics &g, bool poly)
 {
-	const juce::Colour red(0xffff3b2a);
+	const juce::Colour red(skin::mc202 ? 0xff8fc1ea : 0xffff3b2a); // MC-202: blue in place of red
 	g.saveState();
 	g.addTransform(juce::AffineTransform::translation(-17.75f, -32.85f).scaled(0.84f).translated(67.5f, 11.9f));
 	const juce::Rectangle<float> slot(11.0f, 34.0f, 13.5f, 3.0f);
 	drawSlideSlot(g, slot);
 	drawSlideHandle(g, slot, poly ? 1 : 0, 2);
 	drawSlideDetents(g, slot, {"MONO", "POLY"}, 1.45f, col(skin::kText), poly ? 1 : 0, red);
-	drawSlideName(g, slot, "VOICES", col(skin::kOrange));
+	drawSlideName(g, slot, "VOICES", skin::mc202 ? juce::Colour(0xffe8941c) : col(skin::kOrange));
 	g.restoreState();
 }
 
 // VOICE COUNT: how many of POLY's four voices are dealt notes (2, 3 or 4). Above the MONO/POLY switch.
 void HardwareView::drawVoiceCountSwitch(juce::Graphics &g, int count, bool poly)
 {
-	const juce::Colour red(0xffff3b2a);
+	const juce::Colour red(skin::mc202 ? 0xff8fc1ea : 0xffff3b2a); // MC-202: blue in place of red
 	g.saveState();
 	g.addTransform(juce::AffineTransform::translation(-17.75f, -32.85f).scaled(0.84f).translated(67.5f, 3.9f));
 	const juce::Rectangle<float> slot(11.0f, 34.0f, 13.5f, 3.0f);
 	drawSlideSlot(g, slot);
 	drawSlideHandle(g, slot, count, 3);
 	drawSlideDetents(g, slot, {"2", "3", "4"}, 1.45f, col(skin::kText), count, poly ? red : col(skin::kOrange));
-	drawSlideName(g, slot, "COUNT", col(skin::kOrange));
+	drawSlideName(g, slot, "COUNT", skin::mc202 ? juce::Colour(0xffe8941c) : col(skin::kOrange));
 	g.restoreState();
 }
 
@@ -1831,25 +2699,46 @@ void HardwareView::drawVoiceCountSwitch(juce::Graphics &g, int count, bool poly)
 // the tempo knob's SLOW mark.
 void HardwareView::drawTimeDivSwitch(juce::Graphics &g, int position)
 {
-	const juce::Rectangle<float> slot(29.4f, 65.0f, 18.0f, 2.2f);
+	const juce::Rectangle<float> slot(33.0f, 66.2f, 13.5f, 3.0f); // the same length and height as the other slide switches
 	drawSlideSlot(g, slot);
-	drawSlideHandle(g, slot, position, 5);
-	static const char *const kLabels[5] = {"1/2", "2/3", "1", "3/2", "2"};
-	for (int i = 0; i < 5; ++i) {
-		const float cx = slideDetentCentre(slot, i, 5);
-		drawLegendPath(g, kLabels[i], {cx - 1.8f, slot.getBottom() + 0.75f, 3.6f, 1.5f},
-		               legendFont(PFont::HelvMedium, 1.3f), i == position ? col(skin::kOrange) : col(skin::kText), false);
+	drawSlideHandle(g, slot, position, 6);
+	static const char *const kLabels[6] = {"1/4", "1/2", "2/3", "1", "3/2", "2"};
+	for (int i = 0; i < 6; ++i) {
+		const float mid = slot.getCentreX();
+		const float cx = mid + (slideDetentCentre(slot, i, 6) - mid) * 1.22f; // labels spread a little wider than the detents so they are not cramped
+		drawLegendPath(g, kLabels[i], {cx - 1.5f, slot.getBottom() + 0.6f, 3.0f, 1.4f},
+		               legendFont(PFont::HelvMedium, 1.1f), i == position ? col(skin::kOrange) : col(skin::kText), false);
 	}
-	drawLegendPath(g, "DIV", {slot.getRight() + 1.0f, slot.getY() + 0.1f, 6.0f, 2.0f},
+	drawLegendPath(g, "DIV", {slot.getRight() + 1.2f, 69.3f, 6.0f, 2.0f},
 	               legendFont(PFont::HelvMedium, 1.45f), col(skin::kText), true);
+}
+
+// DIST: PRE / POST - the distortion sits before the filter or after it. Under VOLUME, the mirror of DIV under TEMPO.
+void HardwareView::drawDriveSwitch(juce::Graphics &g, bool post)
+{
+	const juce::Rectangle<float> slot(259.0f, 65.0f, 11.0f, 2.2f);
+	drawSlideSlot(g, slot);
+	drawSlideHandle(g, slot, post ? 1 : 0, 2);
+	static const char *const kNames[2] = {"PRE", "POST"};
+	for (int i = 0; i < 2; ++i) {
+		const float cx = slideDetentCentre(slot, i, 2);
+		drawLegendPath(g, kNames[i], {cx - 2.2f, slot.getBottom() + 0.75f, 4.4f, 1.5f},
+		               legendFont(PFont::HelvMedium, 1.3f), (i == 1) == post ? col(skin::kOrange) : col(skin::kText), false);
+	}
+	drawLegendPath(g, "DIST", {slot.getX() - 6.2f, slot.getY() + 0.1f, 5.2f, 2.0f},
+	               legendFont(PFont::HelvMedium, 1.45f), col(skin::kText), true);
+}
+
+int HardwareView::filterModePosition() const
+{
+	return paramValue("filterhp") > 0.5f ? 3 : std::clamp(juce::roundToInt(paramValue("filtermode") * 2.0f), 0, 2);
 }
 
 // ATK DEST: where VCA ATK works - the VCA, the filter's envelope depth, or both. Under LFO2 MODE.
 void HardwareView::drawAttackDestSwitch(juce::Graphics &g, int position)
 {
 	g.saveState();
-	g.addTransform(juce::AffineTransform::translation(0.0f, 9.6f));
-	const juce::Rectangle<float> slot(284.0f, 34.0f, 13.5f, 3.0f);
+	const juce::Rectangle<float> slot(284.0f, 34.0f, 13.5f, 3.0f); // up where the LFO2 MODE switch was
 	drawSlideSlot(g, slot);
 	drawSlideHandle(g, slot, position, 3);
 	drawSlideDetents(g, slot, {"VCA", "VCF", "BOTH"}, 1.45f, col(skin::kText));
@@ -1866,11 +2755,13 @@ void HardwareView::drawQualitySwitch(juce::Graphics &g, int position)
 	drawSlideName(g, slot, "QUALITY");
 }
 
-void HardwareView::drawSubSyncSwitch(juce::Graphics &g, bool enabled)
+void HardwareView::drawSubSyncSwitch(juce::Graphics &g, int position)
 {
+	// OFF / SOFT / HARD
 	const juce::Rectangle<float> slot(47.4f, 34.0f, 13.5f, 3.0f);
 	drawSlideSlot(g, slot);
-	drawSlideHandle(g, slot, enabled ? 1 : 0, 2);
+	drawSlideHandle(g, slot, juce::jlimit(0, 2, position), 3);
+	drawSlideDetents(g, slot, {"OFF", "SOFT", "HARD"}, 1.35f, col(skin::kText));
 	drawSlideName(g, slot, "SUB SYNC");
 }
 
@@ -1923,12 +2814,27 @@ void HardwareView::drawBar(juce::Graphics &g)
 		const auto r = patchPillRect();
 		const juce::Colour green(0xff3ddc6a);
 		const bool hov = m_hover.kind == HitKind::BarPatch, down = m_drag.kind == HitKind::BarPatch;
-		px::drawBox(g, r, 2, down || hov ? green : px::black, green);
-		px::drawFit(g, "RANDOM PATCH", r, 2, true, down || hov ? px::black : green, true);
+		px::drawBox(g, r, 2, down ? green.brighter(0.15f) : hov ? green : px::black, green);
+		px::drawFit(g, "RANDOM PATCH", r, 1, true, down || hov ? px::black : green, true);
+		const auto sr = selectPillRect(); // RANDOM SELECT: the same pill in red
+		const juce::Colour red(0xffff3b30);
+		const bool sh = m_hover.kind == HitKind::BarSelect, sd = m_drag.kind == HitKind::BarSelect;
+		px::drawBox(g, sr, 2, sd ? red.brighter(0.15f) : sh ? red : px::black, red);
+		px::drawFit(g, "RANDOM SELECT", sr, 1, true, sd || sh ? px::black : red, true);
 		const auto mr = midiPillRect();
 		const bool mh = m_hover.kind == HitKind::BarMidi, md = m_drag.kind == HitKind::BarMidi;
 		px::drawBox(g, mr, 2, md || mh ? px::white : px::black, px::white);
-		px::drawFit(g, "EXPORT MIDI", mr, 2, true, md || mh ? px::black : px::white, true);
+		px::drawFit(g, "EXPORT MIDI", mr, 1, true, md || mh ? px::black : px::white, true);
+		const auto ur = unisonPillRect(); // UNISON: an orange pill, lit (filled) while the stack is on
+		const juce::Colour orange(0xffff8412);
+		const bool uOn = paramValue("unisonon") > 0.5f, uh = m_hover.kind == HitKind::BarUnison;
+		px::drawBox(g, ur, 2, uOn || uh ? (uOn && uh ? orange.brighter(0.2f) : orange) : px::black, orange);
+		px::drawFit(g, "UNISON", ur, 1, true, uOn || uh ? px::black : orange, true);
+		const auto smr = smoothPillRect(); // SMOOTH: a blue pill, lit while it is on
+		const juce::Colour blue(0xff4aa8ff);
+		const bool smOn = paramValue("smooth") > 0.5f, smh = m_hover.kind == HitKind::BarSmooth;
+		px::drawBox(g, smr, 2, smOn || smh ? (smOn && smh ? blue.brighter(0.2f) : blue) : px::black, blue);
+		px::drawFit(g, "SMOOTH", smr, 1, true, smOn || smh ? px::black : blue, true);
 	}
 
 	// Status: clock source, tempo, what the voice is doing.
@@ -1936,12 +2842,10 @@ void HardwareView::drawBar(juce::Graphics &g)
 	status << (m_snap.synced ? "HOST " : m_snap.running ? "RUN  " : "STOP ") << juce::String(m_snap.bpm, 1) << " BPM";
 	const auto &l = m_snap.lines;
 	static const char *names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-	status << (l.gate ? "  GATE" : "      ") << (l.accent ? "  ACC" : "     ")
-	       << (l.slide && l.gate ? "  SLIDE" : "       ");
 	(void)names;
+	(void)l; // the GATE / ACC / SLIDE read-outs are gone: the bar's room goes to the buttons
 	if (!m_proc.romLoaded())
-		status = lp::voiceModeStatus("CPU ROM", false) + (l.gate ? "  GATE" : "      ") +
-		         (l.accent ? "  ACC" : "     ") + (l.slide && l.gate ? "  SLIDE" : "       ");
+		status = "NO ROM: MIDI"; // short, so it stays clear of the UNISON pill
 	// Keys held down by a right-click: easy to forget, and the firmware won't leave pitch mode while TAP
 	// is down, so they take over the status until let go.
 	static const char *keyNames[] = {"C",    "C#",   "D",      "D#",    "E",             "F",        "F#",         "G",
@@ -1964,28 +2868,21 @@ void HardwareView::drawBar(juce::Graphics &g)
 		// "STOP 120.0 BPM", then the scope, then GATE / ACC / SLIDE when they are lit.
 		const auto st = m_bar.status().toNearestInt();
 		const juce::String tempo = juce::String(m_snap.synced ? "HOST " : m_snap.running ? "RUN  " : "STOP ") + juce::String(m_snap.bpm, 1) + " BPM";
-		juce::StringArray lit;
-		if (l.gate)
-			lit.add("GATE");
-		if (l.accent)
-			lit.add("ACC");
-		if (l.slide && l.gate)
-			lit.add("SLIDE");
 		const int tw = px::textWidth(tempo, 2, false);
-		px::drawText(g, tempo, st.getX(), st.getCentreY() - 7, 2, false, px::white);
-		const int scopeX = scopeBarX(), roomEnd = (m_service ? scopeX : midiPillRect().getX()) - 12;
-		const int restX = st.getX() + tw + 14;
-		const juce::String rest = lit.joinIntoString("  ");
-		if (rest.isNotEmpty())
-			px::drawFit(g, rest, {restX, st.getY(), juce::jmax(0, roomEnd - restX), st.getHeight()}, 2, false, px::white);
+		const int scopeX = scopeBarX(), roomEnd = (m_service ? scopeX : unisonPillRect().getX() - 84) - 12; // 84 px for the two SPREAD knobs
+		(void)tw; // fitted into the room before the buttons, so it can never run into them
+		const int tx = m_service ? st.getX() : smoothPillRect().getRight() + 10; // the status text starts after the SMOOTH pill
+		px::drawFit(g, tempo, {tx, st.getY(), juce::jmax(0, roomEnd - tx), st.getHeight()}, 2, false, px::white, !m_service); // centred in the open space between SMOOTH and the SPREAD knobs
 		drawBarScope(g, scopeX);
 		return;
 	}
 	{ // any other message gets the bar up to the scope, which stays put at the right
 		auto area = m_bar.status().toNearestInt();
+		if (!m_service)
+			area.setLeft(smoothPillRect().getRight() + 10);
 		const int scopeX = scopeBarX();
-		area.setWidth(juce::jmax(0, (m_service ? scopeX : midiPillRect().getX()) - 12 - area.getX()));
-		px::drawFit(g, status, area, 2, false, held.isEmpty() || m_service ? px::white : lp::col::accent);
+		area.setWidth(juce::jmax(0, (m_service ? scopeX : unisonPillRect().getX() - 84) - 12 - area.getX()));
+		px::drawFit(g, status, area, 2, false, held.isEmpty() || m_service ? px::white : lp::col::accent, !m_service);
 		drawBarScope(g, scopeX);
 	}
 }
@@ -1995,16 +2892,40 @@ juce::Rectangle<int> HardwareView::patchPillRect() const
 {
 	namespace px = lemus::pixel;
 	const auto help = m_bar.help().toNearestInt();
-	const int w = px::textWidth("RANDOM PATCH", 2, true) + 24;
-	return {scopeBarX() - 12 - w, help.getY(), w, help.getHeight()};
+	const int w = juce::roundToInt(0.6f * float(px::textWidth("RANDOM PATCH", 2, true) + 16)); // 40% smaller than the other pills
+	return {scopeBarX() - 12 - w, help.getY(), w, help.getHeight()}; // as tall as SYNC and MODS
+}
+
+// The red RANDOM SELECT pill, just left of RANDOM PATCH.
+juce::Rectangle<int> HardwareView::selectPillRect() const
+{
+	namespace px = lemus::pixel;
+	const auto patch = patchPillRect();
+	const int w = juce::roundToInt(0.6f * float(px::textWidth("RANDOM SELECT", 2, true) + 16));
+	return {patch.getX() - 8 - w, patch.getY(), w, patch.getHeight()};
+}
+
+juce::Rectangle<int> HardwareView::smoothPillRect() const
+{
+	const auto midi = midiPillRect();
+	const auto st = m_bar.status().toNearestInt();
+	return {st.getX(), midi.getY(), midi.getWidth(), midi.getHeight()};
+}
+
+juce::Rectangle<int> HardwareView::unisonPillRect() const
+{
+	namespace px = lemus::pixel;
+	const auto midi = midiPillRect();
+	const int w = midi.getWidth(); // the same length as EXPORT MIDI
+	return {midi.getX() - 8 - w, midi.getY(), w, midi.getHeight()};
 }
 
 juce::Rectangle<int> HardwareView::midiPillRect() const
 {
 	namespace px = lemus::pixel;
-	const auto patch = patchPillRect();
-	const int w = px::textWidth("EXPORT MIDI", 2, true) + 24;
-	return {patch.getX() - 10 - w, patch.getY(), w, patch.getHeight()};
+	const auto select = selectPillRect();
+	const int w = juce::roundToInt(0.6f * float(px::textWidth("EXPORT MIDI", 2, true) + 16));
+	return {select.getX() - 8 - w, select.getY(), w, select.getHeight()};
 }
 
 // Saves the selected pattern as a .mid file the user picks the place for (not on the audio thread).
@@ -2075,32 +2996,204 @@ void HardwareView::drawBarScope(juce::Graphics &g, int x)
 	}
 }
 
+// The little animal for this skin, hiding by the window's resize handle in the bottom-right corner.
+void HardwareView::drawCritter(juce::Graphics &g)
+{
+	const auto bar = m_bar.area();
+	critter::draw(g, lemus::pixel::skinIndex() == 10 ? 0 : lemus::pixel::skinIndex(), float(kWidth) - 34.0f, bar.getBottom() - 4.0f, 2.3f);
+}
+
 void HardwareView::drawHelp(juce::Graphics &g)
 {
-	lemus::panel::drawHelp(g, {0, 0, float(kWidth), float(kPanelHeight)}, "TB-303",
-	                       lemus::panel::byPlace({
-	                           "A W S E D F T G Y H U J K   note keys C C# D D# E F F# G G# A A# B C (patterns 1-8)",
-	                           "Z X C V                     DOWN  UP  ACCENT  SLIDE   (note / tie / rest in TIME MODE)",
-	                           "Q                           PITCH MODE",
-	                           "R                           TIME MODE",
-	                           "I                           FUNCTION (BAR)",
-	                           "Backspace, Delete           PATTERN CLEAR (D.C. / BAR RESET)",
-	                           ",                           BACK",
-	                           "Return                      WRITE/NEXT  (TAP)",
-	                           "Space                       RUN/STOP",
-	                           "1-7                         TRACK / PATT.GROUP switch",
-	                           "F1 F2 F3 F4                 MODE: track write, track play, pattern play, pattern write",
-	                           "",
-	                           "FUNCTION won't end PITCH MODE while TAP is down. For TAP + ACCENT/SLIDE, latch TAP and click them.",
-	                           "MIDI notes play the voice directly: velocity >= 100 accents, overlapping notes slide (the same pitch too),",
-	                           "and with the sustain pedal down every note slides: an accented slide into the same note.",
-	                           "SYNC: HOST runs the sequencer from the DAW transport (DIN sync: run + 24 ppqn clock).",
-	                           "SERVICE: the panel off. Pick a trimmer or part on the right (up/down), turn it there or on the board (left/right).",
-	                           "PARTS in SERVICE: VR3, CUT OFF's pot law: how high full CUT OFF reaches, 1.2 to 3 kHz (double-click: 2.3 kHz, as it ships).",
-	                           "Programming follows the original manual: PATTERN WRITE, pick A/B and 1-8, hold the",
-	                           "pattern key + PATTERN CLEAR, PITCH MODE to enter notes, TIME MODE for note/tie/rest.",
-	                       }),
-	                       kMono);
+	// The help page in the plugin's own pixel style: panel colour, ink-coloured pixel text, inverted
+	// section tabs and dotted rules (host/PixelUi.h).
+	namespace px = lemus::pixel;
+	const juce::Rectangle<int> over(0, 0, kWidth, kPanelHeight);
+	g.setColour(px::black);
+	g.fillRect(over);
+	px::drawBox(g, over.reduced(8), 2, px::black, px::white);
+
+	px::drawText(g, "DNA-303 HELP", 36, 28, 3, true, px::white);
+	px::drawText(g, "BETA", 36 + px::textWidth("DNA-303 HELP", 3, true) + 18, 35, 2, true, px::warn);
+	px::drawDots(g, 36, 64, kWidth - 72, 2, px::grey);
+
+	struct Row { const char *key; const char *text; };
+	auto section = [&](int x, int &y, const char *title) {
+		const int w = px::textWidth(title, 2, true) + 16;
+		g.setColour(px::white);
+		g.fillRect(x, y, w, 20);
+		px::drawText(g, title, x + 8, y + 3, 2, true, px::black);
+		y += 30;
+	};
+	auto rows = [&](int x, int &y, int keyChars, std::initializer_list<Row> list) {
+		for (const auto &r : list) {
+			px::drawText(g, r.key, x, y, 2, false, px::white);
+			px::drawText(g, r.text, x + keyChars * 12, y, 2, false, px::grey);
+			y += 20;
+		}
+		y += 10;
+	};
+
+	int y = 80;
+	const int left = 36, right = 624;
+	if (m_helpPage == 1) {
+		px::drawText(g, "WHAT'S NEW", 36 + px::textWidth("DNA-303 HELP", 3, true) + 18 + px::textWidth("BETA", 2, true) + 18, 35, 2, true, px::white);
+		section(left, y, "DISTORTION");
+		rows(left, y, 12, {
+			{"DIST KNOB", "HOW HARD IT DRIVES"},
+			{"PRE / POST", "SWITCH UNDER VOLUME:"},
+			{"", "PRE = BEFORE THE FILTER, FAT"},
+			{"", "POST = AFTER IT, RESO BITES"},
+			{"CURVE", "TUBE, TRANSISTOR, ASYM, FOLD"},
+			{"", "PICK IT IN MODS > SOUND"},
+			{"TIGHT", "KEEPS THE BASS CLEAN BEFORE"},
+			{"", "THE DISTORTION (MODS > SOUND)"},
+		});
+		section(left, y, "HIGH-PASS FILTER");
+		rows(left, y, 12, {
+			{"HP", "4TH FILTER MODE, LIKE A JUNO"},
+			{"", "12 DB/OCT, CUTOFF 20 HZ-3 KHZ"},
+			{"RESONANCE", "PEAKS IT, UP TO SINGING"},
+			{"FILTER ENV", "MODS > SOUND: INVERTED"},
+			{"", "PULLS THE CUTOFF DOWN"},
+		});
+		section(left, y, "DELAY");
+		rows(left, y, 12, {
+			{"KNOBS", "TIME, FDBK, MIX (ZERO = OFF)"},
+			{"", "PING-PONG, DARKER EACH REPEAT"},
+			{"SYNC", "SHIFT-CLICK DLY TIME: 1/16 - 1/2"},
+			{"LFO SYNC", "SHIFT-CLICK AN LFO RATE KNOB"},
+		});
+		y = 80;
+		section(right, y, "UNISON AND SPREAD");
+		rows(right, y, 15, {
+			{"UNISON", "ORANGE BAR BUTTON, ON / OFF"},
+			{"", "STACKS 2 TO 7 DETUNED COPIES"},
+			{"", "ON ANY WAVEFORM"},
+			{"VOICES", "MODS > MODULATION, 2 TO 7"},
+			{"U. SPREAD", "KNOB BESIDE THE UNISON BUTTON"},
+			{"", "HOW FAR THE COPIES DETUNE"},
+			{"S. SPREAD", "STEREO WIDTH, MONO-SAFE"},
+			{"", "(BOTH IN THE BAR NOW)"},
+		});
+		section(right, y, "ALSO");
+		rows(right, y, 15, {
+			{"USER WAVE", "12 BUILT-IN WAVES, < > IN MODS"},
+			{"", "OR DROP A .WAV (SERUM OK)"},
+			{"USER LVL", "MIXES IT WITH SAW, SUB, SQR"},
+			{"SMOOTH", "MODS HEADER: LESS ALIASING"},
+			{"LIMITER", "SOFT CLIP ABOVE -1 DB"},
+			{"RANDOM", "SAFE, REGULAR, WILD: MODS"},
+			{"SKINS", "MENU > INVERT ALL SKINS"},
+			{"OLD PRESETS", "NEW DIST STAGE, SOUND DIFFERS"},
+			{"MIDI ROOT", "HOLD A KEY: MIDDLE C = AS IS"},
+			{"", "IT PLAYS FROM THAT NOTE"},
+			{"DAW KEYS", "COMPUTER KEYS STAY WITH DAW"},
+		});
+		px::drawDots(g, 36, kPanelHeight - 36, kWidth - 72, 2, px::grey);
+		px::drawText(g, "CLICK FOR SYNTH TIPS", 36, kPanelHeight - 28, 2, false, px::grey);
+		return;
+	}
+	if (m_helpPage == 2) {
+		px::drawText(g, "SYNTH TIPS", 36 + px::textWidth("DNA-303 HELP", 3, true) + 18 + px::textWidth("BETA", 2, true) + 18, 35, 2, true, px::white);
+		section(left, y, "BASS AND ACID");
+		rows(left, y, 12, {
+			{"ACID", "SAW, CUTOFF LOW, RESONANCE UP,"},
+			{"", "ENV MOD UP, DECAY SHORT"},
+			{"SQUELCH", "ACCENT AND SLIDE ON A FEW STEPS,"},
+			{"", "RESONANCE AND ENV MOD HIGH"},
+			{"FAT LOW END", "SUB LEVEL UP, SUB OCTAVE -1,"},
+			{"", "OR UNISON 3 WITH LOW SPREAD"},
+			{"PLUCK", "SHORT DECAY, ENV MOD UP"},
+			{"ZAP / KICK", "MAIN PITCH UP, SHORT DECAY"},
+		});
+		section(left, y, "GRIT");
+		rows(left, y, 12, {
+			{"DIST", "PRE = FAT, POST = BITES"},
+			{"FOLD", "METALLIC: TURN DIST DOWN FIRST"},
+			{"TIGHT", "UP WHEN THE LOWS GO MUDDY"},
+		});
+		section(left, y, "PATTERNS");
+		rows(left, y, 12, {
+			{"INTERNAL", "SOME PATTERNS RUN ON THE"},
+			{"", "BUILT-IN SEQUENCER (CPU ROM)"},
+			{"EXTERNAL", "SOME ARE MADE FOR EXTERNAL"},
+			{"", "MIDI CONTROL FROM YOUR DAW"},
+		});
+		y = 80;
+		section(right, y, "LEADS, PADS AND MOTION");
+		rows(right, y, 15, {
+			{"SUPERSAW", "UNISON 7, SPREAD UP, CUTOFF UP"},
+			{"PAD", "VCA + VCF ATTACK UP, ATK DEST"},
+			{"", "BOTH, DRONE ON, UNISON 4"},
+			{"TEARING LEAD", "SUB SYNC HARD, SWEEP SUB FINE"},
+			{"WOBBLE", "LFO TO VCF, SYNC MODE, SLOW"},
+			{"RISER", "HP MODE, RESONANCE UP, AUTOMATE"},
+			{"", "THE CUTOFF IN YOUR DAW"},
+			{"THIN OUT", "HP AT A LOW CUTOFF CLEARS MUD"},
+			{"WAVETABLE", "AUTOMATE TABLE POS IN YOUR DAW"},
+			{"ALIVE", "MUTATE ADDS SLOW ANALOG DRIFT"},
+			{"IDEAS", "RANDOM PATCH: KEEP WHAT WORKS"},
+		});
+		px::drawDots(g, 36, kPanelHeight - 36, kWidth - 72, 2, px::grey);
+		px::drawText(g, "CLICK TO CLOSE", 36, kPanelHeight - 28, 2, false, px::grey);
+		return;
+	}
+	section(left, y, juce::JUCEApplicationBase::isStandaloneApp() ? "KEYS" : "KEYS (STANDALONE APP ONLY)");
+	rows(left, y, 12, {
+		{"A TO K", "NOTES: A W S E D F T G Y H U J K"},
+		{"Z X C V", "DOWN UP ACCENT SLIDE"},
+		{"Q", "PITCH MODE"},
+		{"R", "TIME MODE (NOTE, TIE, REST)"},
+		{"I", "FUNCTION (BAR)"},
+		{"BKSP, DEL", "PATTERN CLEAR"},
+		{",", "BACK"},
+		{"RETURN", "WRITE/NEXT (TAP)"},
+		{"SPACE", "RUN/STOP (STANDALONE ONLY)"},
+		{"1 TO 7", "TRACK / PATTERN GROUP"},
+		{"F1 TO F4", "MODE: TRACK AND PATTERN"},
+	});
+	section(left, y, "MOUSE AND MIDI");
+	rows(left, y, 12, {
+		{"DRAG", "TURNS A KNOB, SHIFT = FINE"},
+		{"DBL-CLICK", "BACK TO THE DEFAULT"},
+		{"WHEEL", "ALSO TURNS KNOBS"},
+		{"RIGHT-CLICK", "HOLDS A KEY, ESC LETS GO"},
+		{"MIDI IN", "VELOCITY 100+ = ACCENT"},
+		{"", "OVERLAPPING NOTES SLIDE"},
+		{"", "SUSTAIN PEDAL: ALL NOTES SLIDE"},
+		{"SYNC", "INTERNAL OR HOST TRANSPORT"},
+	});
+
+	y = 80;
+	section(right, y, "SOUND");
+	rows(right, y, 15, {
+		{"USER WAVE", "PLAYS YOUR OWN WAVETABLE"},
+		{"", "DROP A .WAV IN MODS > SOUND"},
+		{"", "TABLE POS SCROLLS THE FRAMES"},
+		{"SUB SYNC", "OFF, SOFT OR HARD"},
+		{"PITCH ENVS", "MAIN + SUB: MODS > MODULATION"},
+		{"SID", "C64 PULSE, WIDTH = SID PULSE"},
+		{"POLY", "2 TO 4 VOICES, DRONE HOLDS"},
+		{"QUALITY", "ECO, NORMAL, HIGH, BOUNCE"},
+		{"FILTER", "303, OTA, MOG; LP BP SEM HP12"},
+		{"DIST", "DRIVE KNOB; PRE OR POST FILTER"},
+		{"", "CURVE + TIGHT: MODS > SOUND"},
+		{"UNISON", "BAR BUTTON, 2-7 COPIES, SPREAD"},
+	});
+	section(right, y, "RANDOM AND PRESETS");
+	rows(right, y, 15, {
+		{"RANDOM PATCH", "A NEW SOUND, KEEPS VOLUME"},
+		{"", "AND TEMPO. MAP IT IN YOUR DAW"},
+		{"RANDOM SELECT", "A PRESET FROM THE LOADED"},
+		{"", "PRESET'S OWN FOLDER, MAPPABLE"},
+		{"RAND WILD SAFE", "NEW PATTERNS"},
+		{"EXPORT MIDI", "PATTERN TO A .MID FILE"},
+		{"PRESETS", "CLICK THE NAME IN THE BAR"},
+	});
+
+	px::drawDots(g, 36, kPanelHeight - 36, kWidth - 72, 2, px::grey);
+	px::drawText(g, juce::JUCEApplicationBase::isStandaloneApp() ? "HOVER ANY CONTROL FOR A TIP. CLICK FOR WHAT'S NEW. ? OR ESC CLOSES" : "HOVER ANY CONTROL FOR A TIP. COMPUTER KEYS GO TO YOUR DAW. CLICK FOR WHAT'S NEW", 36, kPanelHeight - 28, 2, false, px::grey);
 }
 
 // The QUALITY switch's hover text: what each setting does, the current one marked.
@@ -2113,7 +3206,7 @@ void HardwareView::drawQualityTip(juce::Graphics &g)
 		"BOUNCE  Plays like NORMAL, switches to HIGH while your DAW bounces or exports.",
 	};
 	const int cur = TB303Processor::quality();
-	const auto font = kMono(12.0f, 1);
+	const auto font = kMono(12.0f * kTipScale, 1);
 	g.setFont(font);
 	float w = 0;
 	for (const char *l : lines) {
@@ -2121,8 +3214,8 @@ void HardwareView::drawQualityTip(juce::Graphics &g)
 		ga.addLineOfText(font, juce::String("> ") + l, 0, 0);
 		w = std::max(w, ga.getBoundingBox(0, -1, true).getWidth());
 	}
-	w += 20;
-	const float lineH = 18.0f, h = lineH * 5 + 14;
+	w += 20 * kTipScale;
+	const float lineH = 18.0f * kTipScale, h = lineH * 5 + 14;
 	const float cx = 24.0f * kPxPerMm, top = 39.5f * kPxPerMm;
 	auto box = juce::Rectangle<float>(cx - 20, top, w, h).constrainedWithin(getLocalBounds().toFloat().reduced(4));
 	g.setColour(lemus::panel::col::tip);
@@ -2153,22 +3246,48 @@ void HardwareView::drawTooltip(juce::Graphics &g)
 		at = {centreOf(e).x * kPxPerMm, e.y1 * kPxPerMm + 6};
 	} else if (h.kind == HitKind::AttackDest) {
 		text = "ATK DEST: where VCA ATK works. VCA = the amplifier. VCF = the filter envelope's depth swells in. BOTH = a full pad swell";
-		at = {268.0f * kPxPerMm, 48.0f * kPxPerMm};
+		at = {250.0f * kPxPerMm, 40.0f * kPxPerMm};
 	} else if (h.kind == HitKind::VoiceCount) {
 		text = "COUNT: how many voices POLY uses, 2, 3 or 4. Fewer voices use less CPU (a new note takes over the oldest one)";
 		at = {60.0f * kPxPerMm, 9.0f * kPxPerMm};
 	} else if (h.kind == HitKind::TimeDiv) {
-		text = "DIV: the pattern runs at this multiple of the tempo, knob or host. 1/2 = half time, 2 = double time, 2/3 and 3/2 = triplet and dotted feels";
+		static const char *const kDivNow[6] = {"1/4 (QUARTER SPEED)", "1/2 (HALF TIME)", "2/3 (TRIPLET FEEL)", "1 (NORMAL SPEED)", "3/2 (DOTTED FEEL)", "2 (DOUBLE TIME)"};
+		const int di = std::clamp(juce::roundToInt(paramValue("timediv") * 5.0f), 0, 5);
+		text = juce::String("DIV NOW: ") + kDivNow[di == 5 ? 0 : di + 1]
+		       + ". The pattern runs at this multiple of the tempo, knob or host. Click to step up, shift-click to step down";
 		at = {30.0f * kPxPerMm, 60.0f * kPxPerMm};
+	} else if (h.kind == HitKind::BarHelp) {
+		text = "HELP: the computer keys, what the mouse does, and a second page with what is new in this build (click once more)";
+		at = {float(kWidth) - 420.0f, 500.0f};
+	} else if (h.kind == HitKind::BarSmooth) {
+		text = "SMOOTH: less aliasing (digital fizz) on the harsh sources: SID, hard sync, FOLD distortion and a user wave. Slightly increases CPU while one of them is in use";
+		at = {float(smoothPillRect().getX()), 500.0f};
+	} else if (h.kind == HitKind::BarUnison) {
+		text = "UNISON: stacks 2 to 7 detuned copies of the oscillator, whatever the waveform (SAW, SUB, SQR, SID or your wavetable). The SPREAD knob sets the detune; the voice count is in the MODS drawer, MODULATION tab";
+		at = {float(unisonPillRect().getX()), 500.0f};
+	} else if (h.kind == HitKind::DriveSwitch) {
+		text = "DIST: PRE = the distortion drives the filter (fat, the resonance stays clean). POST = it squashes the filter's output (the resonance bites). Curve and TIGHT are in the MODS drawer, SOUND tab";
+		at = {222.0f * kPxPerMm, 60.0f * kPxPerMm};
+	} else if (h.kind == HitKind::FilterMode) {
+		text = "FILTER MODE: LP = low-pass, BP = band-pass, SEM = SEM style band-pass, HP = 12 dB per octave high-pass";
+		at = {70.0f * kPxPerMm, 30.0f * kPxPerMm};
 	} else if (h.kind == HitKind::Voices) {
 		text = "VOICES: MONO = one 303 voice. POLY = four voices from MIDI (the sequencer still plays the first voice)";
 		at = {60.0f * kPxPerMm, 16.0f * kPxPerMm};
 	} else if (h.kind == HitKind::FilterType) {
 		text = "FILTER: 303 = the original diode ladder. OTA = four-pole OTA ladder. MOG = Moog transistor ladder. Low-pass only; BP and SEM stay as they are";
 		at = {60.0f * kPxPerMm, 26.5f * kPxPerMm};
+	} else if (h.kind == HitKind::Sid) {
+		text = "SID: the main oscillator becomes a C64 SID chip style one (saw or pulse). The SUB stays analog, so it layers under it. Pulse width is in the MODS drawer";
+		at = {45.0f * kPxPerMm, 9.0f * kPxPerMm};
+	} else if (h.kind == HitKind::UserWave) {
+		text = m_proc.wavetable() == nullptr
+		           ? "USER WAVE: mixes your own wavetable in with the SAW, SUB or SQR (the USER LEVEL knob sets how much). No wave is loaded yet: open the MODS drawer and drop a .wav file into the USER WAVETABLE box"
+		           : "USER WAVE: mixes your own wavetable in with the SAW, SUB or SQR (the USER LEVEL knob sets how much). Change the wave in the MODS drawer (SOUND tab, USER WAVETABLE box); TABLE POS picks the frame";
+		at = {12.0f * kPxPerMm, 42.0f * kPxPerMm};
 	} else if (h.kind == HitKind::Drone) {
 		text = "DRONE: holds the last note you played (C2 at first) sounding until you switch it off";
-		at = {18.0f * kPxPerMm, 39.5f * kPxPerMm};
+		at = {270.0f * kPxPerMm, 39.5f * kPxPerMm};
 	} else if (h.kind == HitKind::PatchRandom) {
 		text = "PATCH: a completely new random sound - knobs and switches all change (not volume, tuning, tempo or the pattern). Press again for another";
 		at = {(kPatchX + 6.0f) * kPxPerMm, (kPatchY + 4.0f) * kPxPerMm};
@@ -2186,14 +3305,14 @@ void HardwareView::drawTooltip(juce::Graphics &g)
 		at = {kSafeX * kPxPerMm, (kRandomY + 5.0f) * kPxPerMm};
 	} else if (h.kind == HitKind::Waveform) {
 		text = paramText("waveform");
-		at = {35.2f * kPxPerMm, 10 * kPxPerMm};
-	} else if (h.kind == HitKind::BarSync || h.kind == HitKind::BarService || h.kind == HitKind::BarMods || h.kind == HitKind::BarHelp) {
+		at = {36.0f * kPxPerMm, 10 * kPxPerMm};
+	} else if (h.kind == HitKind::BarSync || h.kind == HitKind::BarService || h.kind == HitKind::BarMods) {
 		if (!m_showHelp)
 			lemus::panel::drawBarTip(g, m_bar,
 			                         h.kind == HitKind::BarSync      ? m_barSync
 			                         : h.kind == HitKind::BarMods ? m_barMods
 			                                                         : lemus::panel::Bar::kHelp,
-			                         getLocalBounds().toFloat(), kMono);
+			                         getLocalBounds().toFloat(), kMono, kTipScale);
 		return;
 	} else if (h.kind == HitKind::Trimmer) {
 		text = trimmerText(h.index);
@@ -2210,7 +3329,7 @@ void HardwareView::drawTooltip(juce::Graphics &g)
 		                                           : h.kind == HitKind::SubOctave ? juce::Point<float>(169.5f * kPxPerMm, 35.5f * kPxPerMm) : waveformPos();
 		at = {c.x, c.y + 32};
 	}
-	lemus::panel::drawTooltip(g, text, at, getLocalBounds().toFloat(), kMono);
+	lemus::panel::drawTooltip(g, text, at, getLocalBounds().toFloat(), kMono, kTipScale);
 }
 
 // ====================================================================== paint
@@ -2230,21 +3349,50 @@ void HardwareView::paint(juce::Graphics &g)
 	if (m_service) {
 		paintService(g);
 		drawBar(g);
+		drawCritter(g);
 		drawTooltip(g);
 		if (m_showHelp)
 			drawHelp(g);
 		return;
 	}
-	if (skin::kCase != lemus::pixel::black.getARGB() || skin::kText != lemus::pixel::white.getARGB() || skin::kOrange != lemus::pixel::warn.getARGB() || skin::kSubpanel != (skin::inverted ? lemus::pixel::plate.getARGB() : 0xffb0b0b0u) || skin::japanese != lemus::pixel::kSkins[lemus::pixel::skinIndex()].jp) {
+	if (skin::kCase != lemus::pixel::black.getARGB() || skin::kText != lemus::pixel::white.getARGB() || skin::kOrange != lemus::pixel::warn.getARGB() || skin::kSubpanel != (skin::inverted ? (lemus::pixel::flipped() ? lemus::pixel::plate.interpolatedWith(juce::Colours::white, 0.42f) : lemus::pixel::plate).getARGB() : 0xffb0b0b0u) || skin::japanese != lemus::pixel::kSkins[lemus::pixel::skinIndex()].jp || m_skinSeen != lemus::pixel::skinIndex()) {
+		m_skinSeen = lemus::pixel::skinIndex();
 		skin::japanese = lemus::pixel::kSkins[lemus::pixel::skinIndex()].jp; // the MENU's skin toggle changed
-		skin::apply(lemus::pixel::inverted(), lemus::pixel::black.getARGB(), lemus::pixel::white.getARGB(), lemus::pixel::warn.getARGB(), lemus::pixel::plate.getARGB(), lemus::pixel::kSkins[lemus::pixel::skinIndex()].band);
+		skin::apply(lemus::pixel::inverted(), lemus::pixel::black.getARGB(), lemus::pixel::white.getARGB(), lemus::pixel::warn.getARGB(), (lemus::pixel::flipped() ? lemus::pixel::plate.interpolatedWith(juce::Colours::white, 0.42f) : lemus::pixel::plate).getARGB(), lemus::pixel::kSkins[lemus::pixel::skinIndex()].band);
 		skin::gel = lemus::pixel::skinIndex() == 6;
+		skin::acid = lemus::pixel::skinIndex() == 5;
+		if (skin::acid) { skin::darkPlate = !lemus::pixel::flipped(); skin::kPlateInk = lemus::pixel::flipped() ? 0xff1c2a18 : 0xffd6f0cc; } // inverted ACID has a light plate, so dark print
+		skin::waldo = lemus::pixel::skinIndex() == 8;
+		skin::ghibli = lemus::pixel::skinIndex() == 9;
+		skin::real = lemus::pixel::skinIndex() == 10;
+		skin::mc202 = lemus::pixel::skinIndex() == 11;
+		if (skin::mc202) { skin::darkPlate = false; skin::kPlateInk = 0xff1e1e20; skin::kSeamDark = 0xffffffff; skin::kKnobFace = 0xff18191c; skin::kKeyCapFace = 0xff5892c2; skin::kKeyCapFaceLo = 0xff467aa6; }
+		if (skin::waldo) { skin::darkPlate = true; skin::kPlateInk = 0xffeaf1ff; skin::kKnobFace = 0xff262d44; }
 		if (skin::gel)
 			skin::kKnobFace = gel::babyBlue().getARGB();
+		if (lemus::pixel::flipped() && !skin::real && !skin::gel && !skin::mc202 && !skin::waldo) skin::kKnobFace = 0xff222326; // INVERT ALL SKINS: a light background gets dark grey knobs
 		m_staticScale = 0;
+		m_swScale = 0; // the cached switch layer belongs to the old skin too
 	}
 	const float phys = juce::jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
-	if (redrawCache(m_static, m_staticScale, phys)) {
+	// Drawing the whole panel at a big (Retina, enlarged) size takes a while, and the window stays black until it is done. So a first,
+	// quick draft is made at 1x and shown at once; the sharp one follows a moment later (50 ms, a couple of frames).
+	bool wantStatic = redrawCache(m_static, m_staticScale, phys);
+	float staticPhys = phys;
+	if (wantStatic && phys > 1.25f) {
+		const uint32_t nowMs = juce::Time::getMillisecondCounter();
+		if (std::abs(m_staticScale - 1.0f) > 0.01f) { // no draft up yet: make one
+			staticPhys = 1.0f;
+			m_staticDraft = true;
+			m_draftAt = nowMs;
+		} else if (m_staticDraft && nowMs - m_draftAt < 50) {
+			wantStatic = false; // the draft stays on screen for a moment first
+		} else {
+			m_staticDraft = false;
+		}
+	}
+	if (wantStatic) {
+		const float phys = staticPhys; // this render is made at that scale
 		m_staticScale = phys;
 		m_static = juce::Image(juce::Image::RGB, juce::roundToInt(kWidth * phys), juce::roundToInt(kPanelHeight * phys), true);
 		juce::Graphics sg(m_static);
@@ -2253,15 +3401,89 @@ void HardwareView::paint(juce::Graphics &g)
 		// Paint grain: faint per-pixel noise on the silver surfaces (not on the print).
 		juce::Image::BitmapData bd(m_static, juce::Image::BitmapData::readWrite);
 		juce::Random rng(303);
-		if constexpr (!skin::kFlat)
-		for (int y = 0; y < bd.height; ++y)
-			for (int x = 0; x < bd.width; ++x) {
-				auto c = bd.getPixelColour(x, y);
-				if (c.getBrightness() < 0.55f || c.getSaturation() > 0.12f)
-					continue;
-				const float n = (rng.nextFloat() - 0.5f) * 0.035f;
-				bd.setPixelColour(x, y, n > 0 ? c.brighter(n) : c.darker(-n));
+		if constexpr (!skin::kFlat) {
+			if (bd.pixelFormat == juce::Image::RGB && bd.pixelStride == 3) { // the same arithmetic as the slow path below, read straight from the pixels (2 to 3 times faster)
+				for (int y = 0; y < bd.height; ++y) {
+					auto *px = reinterpret_cast<juce::PixelRGB *>(bd.getLinePointer(y));
+					for (int x = 0; x < bd.width; ++x, ++px) {
+						const int r = px->getRed(), gr = px->getGreen(), b = px->getBlue();
+						const int hi = std::max(r, std::max(gr, b)), lo = std::min(r, std::min(gr, b));
+						if (float(hi) / 255.0f < 0.55f || (hi > 0 ? float(hi - lo) / float(hi) : 0.0f) > 0.12f)
+							continue;
+						const float n = (rng.nextFloat() - 0.5f) * 0.035f;
+						if (n > 0) {
+							const float a = 1.0f / (1.0f + n);
+							px->setARGB(255, juce::uint8(255 - a * float(255 - r)), juce::uint8(255 - a * float(255 - gr)), juce::uint8(255 - a * float(255 - b)));
+						} else {
+							const float a = 1.0f / (1.0f + (-n));
+							px->setARGB(255, juce::uint8(a * float(r)), juce::uint8(a * float(gr)), juce::uint8(a * float(b)));
+						}
+					}
+				}
+			} else {
+				for (int y = 0; y < bd.height; ++y)
+					for (int x = 0; x < bd.width; ++x) {
+						auto c = bd.getPixelColour(x, y);
+						if (c.getBrightness() < 0.55f || c.getSaturation() > 0.12f)
+							continue;
+						const float n = (rng.nextFloat() - 0.5f) * 0.035f;
+						bd.setPixelColour(x, y, n > 0 ? c.brighter(n) : c.darker(-n));
+					}
 			}
+		}
+		if (skin::mc202) {
+			// MC-202: a very faint depth. The painted face and the plate fall off a touch from top to bottom, with a soft light from the
+			// top left and a fine lit edge along the top; only pixels that are still the plain face or plate colour are touched.
+			const juce::Colour face(skin::kCase), plate(skin::kSubpanel);
+			const int faceEnd = juce::jmin(bd.height, juce::roundToInt(69.9f * kPxPerMm * phys));
+			auto near = [](juce::Colour a2, juce::Colour b2) { return std::abs(a2.getRed() - b2.getRed()) + std::abs(a2.getGreen() - b2.getGreen()) + std::abs(a2.getBlue() - b2.getBlue()) < 9; };
+			const float edge = 1.3f * phys;
+			for (int y = 0; y < bd.height; ++y)
+				for (int x = 0; x < bd.width; ++x) {
+					const auto c = bd.getPixelColour(x, y);
+					const bool onFace = y < faceEnd && near(c, face), onPlate = y >= faceEnd && near(c, plate);
+					if (!onFace && !onPlate)
+						continue;
+					const float u = float(x) / float(bd.width), v = onFace ? float(y) / float(faceEnd) : float(y - faceEnd) / float(juce::jmax(1, bd.height - faceEnd));
+					float d = (onFace ? 5.0f : 3.0f) * (0.5f - v) + (onFace ? 3.0f : 1.5f) * (0.5f - u) * 0.6f;
+					if (onFace && y < edge) d += 9.0f * (1.0f - float(y) / edge);
+					auto lift = [d](juce::uint8 ch) { return juce::uint8(juce::jlimit(0.0f, 255.0f, float(ch) + d)); };
+					bd.setPixelColour(x, y, juce::Colour(lift(c.getRed()), lift(c.getGreen()), lift(c.getBlue())));
+				}
+		}
+		if (skin::real) {
+			// DNA REAL: the silver plate has a fine, even grain, like the cast and painted panel it copies.
+			const int x0 = juce::jmax(0, juce::roundToInt(2.39f * kPxPerMm * phys)), x1 = juce::jmin(bd.width, juce::roundToInt(298.25f * kPxPerMm * phys));
+			const int y0 = juce::jmax(0, juce::roundToInt(71.55f * kPxPerMm * phys)), y1 = juce::jmin(bd.height, juce::roundToInt(135.37f * kPxPerMm * phys));
+			{ // The face is a dark charcoal, not flat black: a fine bead-blasted grain, a faint sheen from the top left, a lit top edge.
+				const int fx1 = bd.width, fy1 = juce::jmin(bd.height, juce::roundToInt(69.9f * kPxPerMm * phys));
+				juce::Random blast(2303);
+				const float edge = 1.4f * phys;
+				for (int y = 0; y < fy1; ++y)
+					for (int x = 0; x < fx1; ++x) {
+						const auto c = bd.getPixelColour(x, y);
+						if (c.getBrightness() > 0.14f || c.getSaturation() > 0.5f)
+							continue; // only the dark face itself, never the print
+						const float u = float(x) / float(fx1), v = float(y) / float(fy1);
+						float d = 1.5f * juce::jmax(0.0f, 1.0f - (u * 0.55f + v * 1.1f)); // the sheen
+						d += blast.nextFloat() * 2.5f;                                    // the grain
+						if (y < edge) d += 14.0f * (1.0f - float(y) / edge);              // the lit top edge
+						if (x < edge) d += 14.0f * (1.0f - float(x) / edge);
+						if (x > fx1 - 1 - edge) d += 6.0f;
+						auto lift = [d](juce::uint8 ch) { return juce::uint8(juce::jlimit(0.0f, 255.0f, float(ch) + d)); };
+						bd.setPixelColour(x, y, juce::Colour(lift(c.getRed()), lift(c.getGreen()), lift(c.getBlue())));
+					}
+			}
+			juce::Random grain(1303);
+			for (int y = y0; y < y1; ++y)
+				for (int x = x0; x < x1; ++x) {
+					const auto c = bd.getPixelColour(x, y);
+					if (c.getBrightness() < 0.45f || c.getSaturation() > 0.15f)
+						continue; // only the silver itself, not the print or the keys
+					const float n = (grain.nextFloat() - 0.5f) * 0.2f;
+					bd.setPixelColour(x, y, n > 0 ? c.brighter(n) : c.darker(-n));
+				}
+		}
 	}
 	g.drawImageTransformed(m_static, juce::AffineTransform::scale(1.0f / m_staticScale));
 
@@ -2269,34 +3491,36 @@ void HardwareView::paint(juce::Graphics &g)
 		// The slide switches: their text and plates are heavy to draw, and change only when a switch is
 		// moved, so they live in a cached layer (rebuilt after a switch or the skin changes, and not during a
 		// resize, when the last one is simply scaled).
-		const juce::String swKey = juce::String(int(juce::roundToInt(paramValue("waveform") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("velocitydest") * 3.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("filtermode") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("filterslope") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("sweepspeed") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("accentsweepmode") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfodest") * 3.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2dest") * 3.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2wave") * 5.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2mode")))) + "," + juce::String(int(juce::roundToInt(paramValue("lfowave") * 5.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfomode")))) + "," + juce::String(int(juce::roundToInt(paramValue("resonancerange")))) + "," + juce::String(int(juce::roundToInt(paramValue("suboctave") * 4.0f))) + "," + juce::String(int(paramValue("subsync") > 0.5f)) + "," + juce::String(int(paramValue("drone") > 0.5f)) + "," + juce::String(int(juce::roundToInt(paramValue("filtertype") * 2.0f))) + "," + juce::String(int(paramValue("poly") > 0.5f)) + "," + juce::String(juce::roundToInt(paramValue("voices") * 2.0f)) + "," + juce::String(int(juce::roundToInt(paramValue("timediv") * 4.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("vcaattackdest") * 2.0f))) + "," + juce::String(int(TB303Processor::quality())) + "," + juce::String(m_staticScale);
-		if (!m_swLayer.isValid() || swKey != m_swKey || redrawCache(m_swLayer, m_swScale, phys)) {
+		const juce::String swKey = juce::String(int(juce::roundToInt(paramValue("waveform") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("velocitydest") * 3.0f))) + "," + juce::String(filterModePosition()) + "," + juce::String(int(juce::roundToInt(paramValue("filterslope") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("sweepspeed") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("accentsweepmode") * 2.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfodest") * 3.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2dest") * 3.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2wave") * 5.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfo2mode")))) + "," + juce::String(int(juce::roundToInt(paramValue("lfowave") * 5.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("lfomode")))) + "," + juce::String(int(juce::roundToInt(paramValue("resonancerange")))) + "," + juce::String(int(juce::roundToInt(paramValue("suboctave") * 4.0f))) + "," + juce::String(int(paramValue("subsync") > 0.5f)) + juce::String(int(paramValue("softsync") > 0.5f)) + "," + juce::String(int(paramValue("drone") > 0.5f)) + "," + juce::String(int(paramValue("sid") > 0.5f)) + juce::String(int(paramValue("userwave") > 0.5f)) + "," + juce::String(int(juce::roundToInt(paramValue("filtertype") * 2.0f))) + "," + juce::String(int(paramValue("poly") > 0.5f)) + "," + juce::String(juce::roundToInt(paramValue("voices") * 2.0f)) + "," + juce::String(int(juce::roundToInt(paramValue("timediv") * 5.0f))) + "," + juce::String(int(juce::roundToInt(paramValue("vcaattackdest") * 2.0f))) + "," + juce::String(int(paramValue("drivepost") > 0.5f)) + "," + juce::String(int(TB303Processor::quality())) + "," + juce::String(m_staticScale) + "," + juce::String(lemus::pixel::skinIndex());
+		const float layerPhys = m_staticScale; // the switch layer is made at whatever scale the static layer is at (a draft first, then sharp)
+		if (!m_swLayer.isValid() || swKey != m_swKey || std::abs(m_swScale - layerPhys) > 0.01f) {
 			m_swKey = swKey;
-			m_swScale = phys;
-			m_swLayer = juce::Image(juce::Image::ARGB, juce::roundToInt(kWidth * phys), juce::roundToInt(kPanelHeight * phys), true);
+			m_swScale = layerPhys;
+			m_swLayer = juce::Image(juce::Image::ARGB, juce::roundToInt(kWidth * layerPhys), juce::roundToInt(kPanelHeight * layerPhys), true);
 			juce::Graphics sg(m_swLayer);
-			sg.addTransform(juce::AffineTransform::scale(phys * kPxPerMm));
-			drawWaveformSwitch(sg, juce::roundToInt(paramValue("waveform") * 2.0f));
+			sg.addTransform(juce::AffineTransform::scale(layerPhys * kPxPerMm));
+			sg.saveState(); sg.addTransform(juce::AffineTransform::translation(1.0f, 0.0f)); drawWaveformSwitch(sg, juce::roundToInt(paramValue("waveform") * 2.0f)); sg.restoreState();
 	        drawVelocityDestinationSwitch(sg, juce::roundToInt(paramValue("velocitydest") * 3.0f));
-	        drawFilterModeSwitch(sg, juce::roundToInt(paramValue("filtermode") * 2.0f));
+	        drawFilterModeSwitch(sg, filterModePosition());
 	        drawFilterSlopeSwitch(sg, juce::roundToInt(paramValue("filterslope") * 2.0f));
 	        drawSweepSpeedSwitch(sg, juce::roundToInt(paramValue("sweepspeed") * 2.0f));
 	        drawAccentSweepModeSwitch(sg, juce::roundToInt(paramValue("accentsweepmode") * 2.0f));
 	        drawLfoDestinationSwitch(sg, juce::roundToInt(paramValue("lfodest") * 3.0f));
-	        drawLfo2DestinationSwitch(sg, juce::roundToInt(paramValue("lfo2dest") * 3.0f));
-	        drawLfo2WaveSwitch(sg, juce::roundToInt(paramValue("lfo2wave") * 5.0f));
-	        drawLfo2ModeSwitch(sg, juce::roundToInt(paramValue("lfo2mode")));
+	        sg.saveState(); sg.addTransform(juce::AffineTransform::translation(-18.2f, 0.0f)); drawLfo2DestinationSwitch(sg, juce::roundToInt(paramValue("lfo2dest") * 3.0f)); sg.restoreState();
+	        sg.saveState(); sg.addTransform(juce::AffineTransform::translation(-18.2f, 0.0f)); drawLfo2WaveSwitch(sg, juce::roundToInt(paramValue("lfo2wave") * 5.0f)); sg.restoreState();
 	        drawLfoWaveSwitch(sg, juce::roundToInt(paramValue("lfowave") * 5.0f));
-			drawLfoModeSwitch(sg, juce::roundToInt(paramValue("lfomode")));
 	        drawResonanceRangeSwitch(sg, juce::roundToInt(paramValue("resonancerange")));
 	        drawSubOctaveSwitch(sg, juce::roundToInt(paramValue("suboctave") * 4.0f));
-	        drawSubSyncSwitch(sg, paramValue("subsync") > 0.5f);
+	        drawSubSyncSwitch(sg, paramValue("subsync") > 0.5f ? (paramValue("softsync") > 0.5f ? 1 : 2) : 0);
 	        drawDroneSwitch(sg, paramValue("drone") > 0.5f);
+	        sg.saveState(); sg.addTransform(juce::AffineTransform::translation(-0.9f, 0.0f)); drawSidSwitch(sg, paramValue("sid") > 0.5f); sg.restoreState();
+	        drawUserWaveSwitch(sg, paramValue("userwave") > 0.5f);
 	        drawFilterTypeSwitch(sg, juce::roundToInt(paramValue("filtertype") * 2.0f));
 	        drawVoicesSwitch(sg, paramValue("poly") > 0.5f);
 	        drawVoiceCountSwitch(sg, juce::roundToInt(paramValue("voices") * 2.0f), paramValue("poly") > 0.5f);
-	        drawTimeDivSwitch(sg, juce::roundToInt(paramValue("timediv") * 4.0f));
-	        drawAttackDestSwitch(sg, juce::roundToInt(paramValue("vcaattackdest") * 2.0f));
+	        { const int di = juce::roundToInt(paramValue("timediv") * 5.0f); drawTimeDivSwitch(sg, di == 5 ? 0 : di + 1); } // stored index 5 (1/4) is drawn first
+	        drawDriveSwitch(sg, paramValue("drivepost") > 0.5f);
+	        sg.saveState(); sg.addTransform(juce::AffineTransform::translation(-18.2f, 0.0f)); drawAttackDestSwitch(sg, juce::roundToInt(paramValue("vcaattackdest") * 2.0f)); sg.restoreState();
 	        drawQualitySwitch(sg, TB303Processor::quality());
 		}
 		g.drawImageTransformed(m_swLayer, juce::AffineTransform::scale(1.0f / m_swScale));
@@ -2304,9 +3528,23 @@ void HardwareView::paint(juce::Graphics &g)
 	{
 		juce::Graphics::ScopedSaveState s(g);
 		g.addTransform(juce::AffineTransform::scale(kPxPerMm));
-		for (size_t i = 0; i < m_knobs.size(); ++i)
+		drawKeyGaps(g, phys);
+		for (size_t i = 0; i < m_knobs.size(); ++i) {
+			if (isBarKnob(m_knobs[i])) // the SPREAD knobs live in the bar: drawn after it
+				continue;
+			const auto faceWas = skin::kKnobFace;
+			if (std::strcmp(m_knobs[i].param, "userlevel") == 0)
+				skin::kKnobFace = quietKnobFace(); // USER LVL stays in the background
+			struct Restore { uint32_t &r; uint32_t v; ~Restore() { r = v; gQuietKnob = false; } } restoreFace{skin::kKnobFace, faceWas};
+			gQuietKnob = std::strcmp(m_knobs[i].param, "userlevel") == 0;
 			drawKnob(g, m_knobs[i], paramValue(m_knobs[i].param),
 			         (m_hover.kind == HitKind::Knob && m_hover.index == int(i)) || (m_drag.kind == HitKind::Knob && m_drag.index == int(i)));
+		}
+		{ // DLY TIME's label is live: the note value while the delay is synced
+			const bool synced = paramValue("delaysync") > 0.5f;
+			const juce::String txt = synced ? juce::String(TB303Processor::delayDivName(TB303Processor::delayDivIndex(paramValue("delaytime")))) + " SYNC" : juce::String("DLY TIME");
+			drawLegendPath(g, txt, {277.6f - 0.3f, 67.6f, 7.4f, 1.1f}, legendFont(PFont::HelvMedium, 1.2f), synced ? col(skin::kOrange) : col(skin::kText), false);
+		}
 		for (size_t i = 0; i < m_switches.size(); ++i) {
 			auto *p = m_proc.params().getParameter(m_switches[i].param);
 			const int n = int(m_switches[i].detentsDeg.size());
@@ -2323,9 +3561,70 @@ void HardwareView::paint(juce::Graphics &g)
 	drawPatternGlow(g);
 	drawControlText(g);
 	drawBar(g);
+	if (!m_service) { // S. SPREAD and U. SPREAD: small knobs in the bar, beside the UNISON pill
+		juce::Graphics::ScopedSaveState s(g);
+		g.addTransform(juce::AffineTransform::scale(kPxPerMm));
+		const auto faceWas = skin::kKnobFace;
+		skin::kKnobFace = quietKnobFace();
+		gQuietKnob = true;
+		for (size_t i = 0; i < m_knobs.size(); ++i)
+			if (isBarKnob(m_knobs[i]))
+				drawKnob(g, m_knobs[i], paramValue(m_knobs[i].param),
+				         (m_hover.kind == HitKind::Knob && m_hover.index == int(i)) || (m_drag.kind == HitKind::Knob && m_drag.index == int(i)));
+		skin::kKnobFace = faceWas;
+		gQuietKnob = false;
+		g.addTransform(juce::AffineTransform::scale(1.0f / kPxPerMm)); // back to pixels for the little labels under them
+		namespace px = lemus::pixel;
+		for (size_t i = 0; i < m_knobs.size(); ++i)
+			if (isBarKnob(m_knobs[i])) {
+				const char *name = std::strcmp(m_knobs[i].param, "unispread") == 0 ? "U.SPR" : "S.SPR";
+				const auto c = centreOf(el(m_knobs[i].element)) * kPxPerMm;
+				px::drawText(g, name, juce::roundToInt(c.x) - px::textWidth(name, 1, true) / 2, kPanelHeight + 30, 1, true, px::white);
+			}
+	}
+	drawCritter(g);
 	drawTooltip(g);
 	if (m_showHelp)
 		drawHelp(g);
+}
+
+// The fine printed line between each pair of note keys, as on a real 303's plate: from the tips of the keys down to the PATTERN band,
+// all alike, a dark line that deepens and opens out at the foot, in the print colour of the other dividers (so it follows every skin).
+// Drawn live, not in the cached picture, so every line lands on the same whole screen pixels at whatever size the window is: the
+// same width and the same darkness each. `g` is in millimetres; `phys` the screen's pixels per point. It goes under the key caps and LEDs.
+void HardwareView::drawKeyGaps(juce::Graphics &g, float phys)
+{
+	const int ref = findElement("lower_div_down_up");
+	if (ref < 0)
+		return;
+	const auto ink = col(skin::elementColour(el(ref)));
+	const float kx0 = 74.31f, pitch = 16.39f, bottom = 119.43f; // the C key's centre, the key spacing, the PATTERN band's top
+	const float ds = kPxPerMm * juce::jmax(1.0f, phys);   // screen pixels per millimetre
+	const float wPx = juce::jmax(2.0f, std::round(0.5f * ds));     // the same whole number of pixels for every line
+	for (int k = 0; k < 7; ++k) {
+		const bool behindBlackKey = k != 2 && k != 6;                 // the lines either side of E-F and B-C run free to the top
+		const float top = behindBlackKey ? 103.2f : 79.5f;           // the others start where the black keys end
+		const float x0 = std::round(((kx0 + pitch * (float(k) + 0.5f)) * ds) - 0.5f * wPx) / ds, w = wPx / ds;
+		g.setColour(ink.withAlpha(0.8f));
+		g.fillRect(x0, top, w, bottom - 0.7f - top);
+		juce::Path foot; // deepens and opens out a little at the foot, running into the band
+		foot.startNewSubPath(x0, bottom - 0.7f);
+		foot.lineTo(x0 + w, bottom - 0.7f);
+		foot.lineTo(x0 + w + 0.2f, bottom + 0.2f);
+		foot.lineTo(x0 - 0.2f, bottom + 0.2f);
+		foot.closeSubPath();
+		g.setColour(ink);
+		g.fillPath(foot);
+	}
+	// The double fine line that closes the keyboard on its right: the first at the edge of the high C key, the second carrying on up
+	// from the outline that wraps round the corner of the PATTERN band.
+	const float cx[2] = {197.75f, 198.94f}, ctop[2] = {79.5f, 97.0f};
+	for (int j = 0; j < 2; ++j) {
+		const float wj = juce::jmax(1.0f, std::round(0.3f * ds)); // both as fine as the outline the second continues
+		const float x0 = std::round((cx[j] * ds) - 0.5f * wj) / ds;
+		g.setColour(ink);
+		g.fillRect(x0, ctop[j], wj / ds, bottom - ctop[j] + 0.5f);
+	}
 }
 
 // A soft coloured halo round RANDOM / WILD / SAFE while one is held, easing out when it is let go.
@@ -2353,11 +3652,20 @@ void HardwareView::drawPatternGlow(juce::Graphics &g)
 	}
 }
 
+void HardwareView::releaseTextFocus()
+{
+	if (!juce::JUCEApplicationBase::isStandaloneApp()) {
+		setWantsKeyboardFocus(false);
+		giveAwayKeyboardFocus();
+	}
+}
+
 void HardwareView::commitControlText()
 {
 	if (!m_ctlEditing)
 		return;
 	m_ctlEditing = false;
+	releaseTextFocus();
 	const auto name = m_ctlBuffer.trim();
 	m_proc.setControlledBy(name); // empty: back to the prompt
 	repaint();
@@ -2382,17 +3690,26 @@ void HardwareView::drawControlText(juce::Graphics &g)
 	if (m_ctlEditing && m_ctlBuffer.isEmpty())
 		ink = ink.withAlpha(0.8f);
 	const juce::String shown = waiting ? text + (blink ? "_" : " ") : text;
-	// drawn at unit 2 and scaled a little, about its anchor
-	constexpr float kScale = 0.95f;
+	// The line fits the white rule above it: it starts where the rule starts and, at full length, ends where it ends (the
+	// prompt, or a long name, is scaled to fit; a short finished line is centred under the rule at the same size).
 	const int w = px::textWidth(shown, 2, false);
-	const int y = area.getY() + (area.getHeight() - 14) / 2;
+	const int y = area.getY() + (area.getHeight() - 14) / 2 + juce::roundToInt(1.0f * kPxPerMm); // sits 1 mm lower, clear of the logo above
 	const float cy = float(y) + 7.0f;
-	const int ruleCentre = juce::roundToInt(kCtlRuleCentreX * kPxPerMm); // the white rule above
+	const float ruleX0 = kCtlRuleX0 * kPxPerMm, ruleW = (kCtlRuleX1 - kCtlRuleX0) * kPxPerMm;
+	const float promptW = float(px::textWidth(juce::String("WHO'S CONTROLLING THIS?_"), 2, false));
+	const float kScale = ruleW / promptW; // the prompt's size: the height of every line
+	// typing: the prompt's width at most; a finished line is stretched across the whole rule, end to end (a very short name is
+	// not stretched past about twice the prompt's letter width, and is centred instead)
+	const float kScaleX = waiting ? juce::jmin(kScale, ruleW / float(w)) : juce::jmin(ruleW / float(w), 1.9f * kScale);
+	const float drawnW = float(w) * kScaleX;
+	const float left = waiting ? ruleX0 : ruleX0 + 0.5f * (ruleW - drawnW); // typing starts at the rule's start, so the dash stays put
+	const float anchorX = left;
+	constexpr float kTall = 1.55f; // taller than wide, so it is not skinny beside the logo above (about 1.7 mm more height)
 	// A soft glow behind the letters, like a lit clock display: the text drawn into a small cached image and
 	// blurred, repainted only when the line (or the blinking dash) changes.
 	{
 		const float sc = juce::jmax(1.0f, g.getInternalContext().getPhysicalPixelScaleFactor());
-		constexpr int pad = 10;
+		constexpr int pad = 16;
 		const juce::String key = shown + "|" + juce::String::toHexString(int(ink.getARGB())) + "|" + juce::String(sc) + "|" + juce::String(waiting ? 1 : 0);
 		if (key != m_ctlGlowKey || !m_ctlGlowImg.isValid()) {
 			m_ctlGlowKey = key;
@@ -2401,16 +3718,8 @@ void HardwareView::drawControlText(juce::Graphics &g)
 				juce::Graphics gi(src);
 				gi.addTransform(juce::AffineTransform::scale(sc).translated(0, 0).followedBy(juce::AffineTransform()));
 				gi.addTransform(juce::AffineTransform::translation(float(pad - area.getX()), float(pad - area.getY())));
-				if (waiting) {
-					const int promptW = px::textWidth(juce::String("WHO'S CONTROLLING THIS?_"), 2, false);
-					const int left = ruleCentre - promptW / 2;
-					gi.addTransform(juce::AffineTransform::scale(kScale, kScale, float(ruleCentre), cy));
-					px::drawText(gi, shown, left, y, 2, false, ink);
-				} else {
-					const int right = juce::roundToInt(kCtlEndX * kPxPerMm);
-					gi.addTransform(juce::AffineTransform::scale(kScale, kScale, float(right), cy));
-					px::drawText(gi, shown, right - w, y, 2, false, ink);
-				}
+				gi.addTransform(juce::AffineTransform::scale(kScaleX, kScale * kTall, anchorX, cy));
+				px::drawText(gi, shown, juce::roundToInt(left), y, 2, false, ink);
 			}
 			juce::Image out(juce::Image::ARGB, src.getWidth(), src.getHeight(), true);
 			juce::GlowEffect glow;
@@ -2422,16 +3731,8 @@ void HardwareView::drawControlText(juce::Graphics &g)
 		g.drawImageTransformed(m_ctlGlowImg, juce::AffineTransform::scale(1.0f / sc).translated(float(area.getX() - pad), float(area.getY() - pad)));
 	}
 	juce::Graphics::ScopedSaveState state(g);
-	if (waiting) { // the prompt is centred under the rule; typing starts where it starts, so the dash stays put
-		const int promptW = px::textWidth(juce::String("WHO'S CONTROLLING THIS?_"), 2, false);
-		const int left = ruleCentre - promptW / 2;
-		g.addTransform(juce::AffineTransform::scale(kScale, kScale, float(ruleCentre), cy));
-		px::drawText(g, shown, left, y, 2, false, ink);
-	} else { // a finished line: its end in line with the end of the "3" in dna.303
-		const int right = juce::roundToInt(kCtlEndX * kPxPerMm);
-		g.addTransform(juce::AffineTransform::scale(kScale, kScale, float(right), cy));
-		px::drawText(g, shown, right - w, y, 2, false, ink);
-	}
+	g.addTransform(juce::AffineTransform::scale(kScaleX, kScale * kTall, anchorX, cy));
+	px::drawText(g, shown, juce::roundToInt(left), y, 2, false, ink);
 }
 
 // ====================================================================== interaction
@@ -2448,8 +3749,24 @@ HardwareView::Hit HardwareView::hitTest(juce::Point<float> p) const
 			return {HitKind::BarMods, int(BarItem::Mods)};
 		if (!m_service && patchPillRect().toFloat().contains(p))
 			return {HitKind::BarPatch, 0};
+		if (!m_service && selectPillRect().toFloat().contains(p))
+			return {HitKind::BarSelect, 0};
 		if (!m_service && midiPillRect().toFloat().contains(p))
 			return {HitKind::BarMidi, 0};
+		if (!m_service && unisonPillRect().toFloat().contains(p))
+			return {HitKind::BarUnison, 0};
+		if (!m_service && smoothPillRect().toFloat().contains(p))
+			return {HitKind::BarSmooth, 0};
+		if (!m_service) { // the two SPREAD knobs sit in the bar, beside the UNISON pill
+			const auto mm = toMm(p);
+			for (size_t i = 0; i < m_knobs.size(); ++i) {
+				if (std::strcmp(m_knobs[i].param, "unispread") != 0 && std::strcmp(m_knobs[i].param, "stereospread") != 0)
+					continue;
+				const Element &e = el(m_knobs[i].element);
+				if (centreOf(e).getDistanceFrom(mm) < (e.x1 - e.x0) * 0.5f + 0.5f)
+					return {HitKind::Knob, int(i)};
+			}
+		}
 		return {};
 	}
 	if (m_service)
@@ -2459,35 +3776,35 @@ HardwareView::Hit HardwareView::hitTest(juce::Point<float> p) const
 		return {HitKind::ControlText, 0};
 	if (juce::Rectangle<float>(61.0f, 0.0f, 13.0f, 7.4f).contains(mm))
 		return {HitKind::VoiceCount, 0};
-	if (juce::Rectangle<float>(28.5f, 64.8f, 28.0f, 5.2f).contains(mm))
+	if (juce::Rectangle<float>(32.0f, 65.5f, 23.0f, 6.0f).contains(mm))
 		return {HitKind::TimeDiv, 0};
+	if (juce::Rectangle<float>(250.5f, 64.8f, 21.0f, 5.2f).contains(mm))
+		return {HitKind::DriveSwitch, 0};
 	if (mm.getDistanceFrom({kRandomX, kRandomY}) < 3.0f)
 		return {HitKind::Random, 0};
 	if (mm.getDistanceFrom({kWildX, kRandomY}) < 2.6f)
 		return {HitKind::RandomWild, 0};
 	if (mm.getDistanceFrom({kSafeX, kRandomY}) < 2.6f)
 		return {HitKind::RandomSafe, 0};
-    if (juce::Rectangle<float>(247.6f, 33.0f, 13.5f, 5.0f).contains(mm))
+    if (juce::Rectangle<float>(229.4f, 33.0f, 13.5f, 5.0f).contains(mm))
         return {HitKind::Lfo2Destination, 0};
-    if (juce::Rectangle<float>(265.8f, 33.0f, 13.5f, 5.0f).contains(mm))
+    if (juce::Rectangle<float>(246.55f, 33.0f, 15.6f, 5.0f).contains(mm))
         return {HitKind::Lfo2Wave, 0};
-    if (juce::Rectangle<float>(284.0f, 33.0f, 13.5f, 5.0f).contains(mm))
-        return {HitKind::Lfo2Mode, 0};
     if (juce::Rectangle<float>(174.8f, 33.0f, 13.5f, 5.0f).contains(mm))
         return {HitKind::VelocityDestination, 0};
-    if (juce::Rectangle<float>(83.8f, 33.0f, 13.5f, 5.0f).contains(mm))
+    if (juce::Rectangle<float>(83.8f, 33.0f, 16.0f, 5.0f).contains(mm))
         return {HitKind::FilterMode, 0};
     if (juce::Rectangle<float>(102.0f, 33.0f, 13.5f, 5.0f).contains(mm))
         return {HitKind::FilterSlope, 0};
     if (juce::Rectangle<float>(65.6f, 33.0f, 13.5f, 5.0f).contains(mm))
         return {HitKind::SubOctave, 0};
-    if (juce::Rectangle<float>(9.7f, 33.0f, 13.5f, 5.0f).contains(mm))
+    if (juce::Rectangle<float>(284.0f, 33.0f, 13.5f, 5.0f).contains(mm))
         return {HitKind::Drone, 0};
     if (juce::Rectangle<float>(61.0f, 15.8f, 13.0f, 9.0f).contains(mm))
         return {HitKind::FilterType, 0};
     if (juce::Rectangle<float>(61.0f, 7.4f, 13.0f, 8.2f).contains(mm))
         return {HitKind::Voices, 0};
-    if (juce::Rectangle<float>(283.5f, 38.0f, 14.5f, 9.0f).contains(mm))
+    if (juce::Rectangle<float>(265.3f, 28.4f, 14.5f, 9.0f).contains(mm))
         return {HitKind::AttackDest, 0};
     if (juce::Rectangle<float>(29.2f, 33.0f, 13.5f, 5.0f).contains(mm))
         return {HitKind::Quality, 0};
@@ -2513,12 +3830,14 @@ HardwareView::Hit HardwareView::hitTest(juce::Point<float> p) const
 
     if (juce::Rectangle<float>(156.6f, 33.0f, 13.5f, 5.0f).contains(mm))        return {HitKind::AccentSweepMode, 0};
     if (juce::Rectangle<float>(193.0f, 33.0f, 13.5f, 5.0f).contains(mm))        return {HitKind::LfoDestination, 0};
-    if (juce::Rectangle<float>(211.2f, 27.0f, 13.5f, 11.0f).contains(mm))
+    if (juce::Rectangle<float>(210.15f, 27.0f, 15.6f, 11.0f).contains(mm))
         return {HitKind::LfoWave, 0};
-    if (juce::Rectangle<float>(229.4f, 28.5f, 13.5f, 10.0f).contains(mm))
-        return {HitKind::LfoMode, 0};
 
-    if (juce::Rectangle<float>(26.0f, 0.0f, 19.0f, 8.0f).contains(mm))
+    if (juce::Rectangle<float>(44.1f, 0.0f, 14.0f, 8.0f).contains(mm))
+        return {HitKind::Sid, 0};
+    if (juce::Rectangle<float>(9.7f, 33.0f, 13.5f, 5.0f).contains(mm))
+        return {HitKind::UserWave, 0};
+    if (juce::Rectangle<float>(26.5f, 0.0f, 19.0f, 8.0f).contains(mm))
         return {HitKind::Waveform, 0};
 
     return {};
@@ -2542,9 +3861,15 @@ void HardwareView::mouseExit(const juce::MouseEvent &)
 
 void HardwareView::mouseDown(const juce::MouseEvent &e)
 {
-	grabKeyboardFocus();
-	if (m_showHelp) {
-		m_showHelp = false;
+	if (juce::JUCEApplicationBase::isStandaloneApp())
+		grabKeyboardFocus();
+	if (m_showHelp) { // a click turns to the next page; on the last page it closes
+		if (m_helpPage < 2)
+			++m_helpPage;
+		else {
+			m_showHelp = false;
+			m_helpPage = 0;
+		}
 		repaint();
 		return;
 	}
@@ -2557,14 +3882,27 @@ void HardwareView::mouseDown(const juce::MouseEvent &e)
 		if (!m_ctlEditing) {
 			m_ctlEditing = true;
 			m_ctlBuffer = m_proc.controlledBy();
+			m_ctlFresh = m_ctlBuffer.isNotEmpty(); // the old name starts out selected: the first letter typed replaces it, BACKSPACE edits it
 		}
+		setWantsKeyboardFocus(true); // typing a name needs the keys, in a DAW too. Asked for on EVERY click, so a line left
+		grabKeyboardFocus();         // open when the keys were lost (the host took them) can be clicked and typed into again
 		repaint();
 		break;
-	case HitKind::Knob:
+	case HitKind::Knob: {
+		// SHIFT-click toggles tempo sync on the DELAY TIME and the two LFO RATE knobs (there are no sync switches for them)
+		const char *kp = m_knobs[size_t(m_drag.index)].param;
+		const char *syncParam = std::strcmp(kp, "delaytime") == 0 ? "delaysync" : std::strcmp(kp, "lforate") == 0 ? "lfomode" : std::strcmp(kp, "lfo2rate") == 0 ? "lfo2mode" : nullptr;
+		if (syncParam != nullptr && (e.mods.isShiftDown() || e.mods.isRightButtonDown() || e.mods.isAltDown())) { // SHIFT, right-click or ALT: some hosts swallow one of them
+			setParamValue(syncParam, paramValue(syncParam) > 0.5f ? 0.0f : 1.0f);
+			m_drag = {};
+			repaint();
+			break;
+		}
 		m_dragStartValue = paramValue(m_knobs[size_t(m_drag.index)].param);
 		if (auto *p = m_proc.params().getParameter(m_knobs[size_t(m_drag.index)].param))
 			p->beginChangeGesture();
 		break;
+	}
 	case HitKind::Switch: {
 		auto *p = m_proc.params().getParameter(m_switches[size_t(m_drag.index)].param);
 		m_dragStartValue = p ? p->getValue() : 0;
@@ -2601,19 +3939,32 @@ void HardwareView::mouseDown(const juce::MouseEvent &e)
         case HitKind::SubSync:
         case HitKind::Quality:
         case HitKind::Drone:
+        case HitKind::Sid:
+        case HitKind::UserWave:
         case HitKind::FilterType:
         case HitKind::Voices:
         case HitKind::VoiceCount:
         case HitKind::TimeDiv:
+        case HitKind::DriveSwitch:
         case HitKind::AttackDest:
             break;
 
 	case HitKind::BarMidi:
 		exportMidi();
 		break;
+	case HitKind::BarSmooth:
+		setParamValue("smooth", paramValue("smooth") > 0.5f ? 0.0f : 1.0f);
+		break;
+	case HitKind::BarUnison:
+		setParamValue("unisonon", paramValue("unisonon") > 0.5f ? 0.0f : 1.0f);
+		break;
+	case HitKind::BarSelect:
+		m_randomMsg = m_proc.pressSelect();
+		m_randomUntil = juce::Time::getMillisecondCounter() + 4000;
+		break;
 	case HitKind::BarPatch:
 	case HitKind::PatchRandom:
-		m_randomMsg = m_proc.randomizePatch();
+		m_randomMsg = m_proc.pressPatch();
 		m_randomUntil = juce::Time::getMillisecondCounter() + 4000;
 		break;
 	case HitKind::RandomWild:
@@ -2647,6 +3998,7 @@ void HardwareView::mouseDown(const juce::MouseEvent &e)
 		break;
 	case HitKind::BarHelp:
 		m_showHelp = !m_showHelp;
+		m_helpPage = 0;
 		break;
 	default:
 		break;
@@ -2657,9 +4009,13 @@ void HardwareView::mouseDown(const juce::MouseEvent &e)
 void HardwareView::mouseDrag(const juce::MouseEvent &e)
 {
 	if (m_drag.kind == HitKind::Knob) {
-		const float sens = e.mods.isShiftDown() ? 0.0008f : 0.004f;
+		const bool subFine = std::strcmp(m_knobs[size_t(m_drag.index)].param, "subfinetune") == 0;
+		const float sens = e.mods.isShiftDown() && !subFine ? 0.0008f : 0.004f;
 		const float dy = (m_dragStart.y - e.position.y) + (e.position.x - m_dragStart.x) * 0.3f;
-		setParamValue(m_knobs[size_t(m_drag.index)].param, m_dragStartValue + dy * sens);
+		float value = m_dragStartValue + dy * sens;
+		if (subFine && e.mods.isShiftDown()) // SUB FINE + shift: whole semitones
+			value = subFineSemitone(juce::jlimit(0.0f, 1.0f, value), paramValue("subsync") > 0.5f);
+		setParamValue(m_knobs[size_t(m_drag.index)].param, snapCentred(m_knobs[size_t(m_drag.index)].param, value, e.mods.isShiftDown()));
 	} else if (m_drag.kind == HitKind::Switch) {
 		const auto &s = m_switches[size_t(m_drag.index)];
 		const auto c = m_service ? servicePos(s.element) : centreOf(el(s.element)) * kPxPerMm;
@@ -2703,11 +4059,12 @@ void HardwareView::mouseUp(const juce::MouseEvent &e)
         const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 2 : 1)) % 3;
         setParamValue("sweepspeed", float(next) / 2.0f);
     } else if (m_drag.kind == HitKind::FilterMode && e.getDistanceFromDragStart() < 4) {
-        const int pos = std::clamp(
-            juce::roundToInt(paramValue("filtermode") * 2.0f), 0, 2);
+        const int pos = filterModePosition();
         const int next = (pos + (e.mods.isRightButtonDown() ||
-            e.mods.isShiftDown() ? 2 : 1)) % 3;
-        setParamValue("filtermode", float(next) / 2.0f);
+            e.mods.isShiftDown() ? 3 : 1)) % 4;
+        // positions 0-2 are LP / BP / SEM, position 3 is the 12 dB high-pass (its own switch, so old presets stay valid)
+        setParamValue("filterhp", next == 3 ? 1.0f : 0.0f);
+        setParamValue("filtermode", next == 3 ? 0.0f : float(next) / 2.0f);
     } else if (m_drag.kind == HitKind::VelocityDestination &&
                e.getDistanceFromDragStart() < 4) {
         const int pos = std::clamp(
@@ -2762,9 +4119,12 @@ void HardwareView::mouseUp(const juce::MouseEvent &e)
         const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 2 : 1)) % 3;
         setParamValue("voices", float(next) / 2.0f);
     } else if (m_drag.kind == HitKind::TimeDiv && e.getDistanceFromDragStart() < 4) {
-        const int pos = std::clamp(juce::roundToInt(paramValue("timediv") * 4.0f), 0, 4);
-        const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 4 : 1)) % 5;
-        setParamValue("timediv", float(next) / 4.0f);
+        const int di = std::clamp(juce::roundToInt(paramValue("timediv") * 5.0f), 0, 5);
+        const int pos = di == 5 ? 0 : di + 1; // the panel order is 1/4, 1/2, 2/3, 1, 3/2, 2; the stored index has 1/4 last
+        const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 5 : 1)) % 6;
+        setParamValue("timediv", float(next == 0 ? 5 : next - 1) / 5.0f);
+    } else if (m_drag.kind == HitKind::DriveSwitch && e.getDistanceFromDragStart() < 4) {
+        setParamValue("drivepost", paramValue("drivepost") > 0.5f ? 0.0f : 1.0f);
     } else if (m_drag.kind == HitKind::Voices && e.getDistanceFromDragStart() < 4) {
         setParamValue("poly", paramValue("poly") > 0.5f ? 0.0f : 1.0f);
     } else if (m_drag.kind == HitKind::FilterType && e.getDistanceFromDragStart() < 4) {
@@ -2773,12 +4133,19 @@ void HardwareView::mouseUp(const juce::MouseEvent &e)
         setParamValue("filtertype", float(next) / 2.0f);
     } else if (m_drag.kind == HitKind::Drone && e.getDistanceFromDragStart() < 4) {
         setParamValue("drone", paramValue("drone") > 0.5f ? 0.0f : 1.0f);
+    } else if (m_drag.kind == HitKind::Sid && e.getDistanceFromDragStart() < 4) {
+        setParamValue("sid", paramValue("sid") > 0.5f ? 0.0f : 1.0f);
+    } else if (m_drag.kind == HitKind::UserWave && e.getDistanceFromDragStart() < 4) {
+        setParamValue("userwave", paramValue("userwave") > 0.5f ? 0.0f : 1.0f);
     } else if (m_drag.kind == HitKind::Quality && e.getDistanceFromDragStart() < 4) {
         const int pos = TB303Processor::quality();
         const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 3 : 1)) % 4;
         TB303Processor::setQuality(next);
     } else if (m_drag.kind == HitKind::SubSync && e.getDistanceFromDragStart() < 4) {
-        setParamValue("subsync", paramValue("subsync") > 0.5f ? 0.0f : 1.0f);
+        const int pos = paramValue("subsync") > 0.5f ? (paramValue("softsync") > 0.5f ? 1 : 2) : 0;
+        const int next = (pos + (e.mods.isRightButtonDown() || e.mods.isShiftDown() ? 2 : 1)) % 3; // OFF -> SOFT -> HARD
+        setParamValue("subsync", next > 0 ? 1.0f : 0.0f);
+        setParamValue("softsync", next == 1 ? 1.0f : 0.0f);
     }
 
 	m_drag = {};
@@ -2849,27 +4216,36 @@ bool HardwareView::keyPressed(const juce::KeyPress &k)
 			commitControlText();
 		} else if (k == juce::KeyPress::escapeKey) {
 			m_ctlEditing = false;
+			releaseTextFocus();
 			repaint();
 		} else if (k == juce::KeyPress::backspaceKey) {
+			m_ctlFresh = false;
 			m_ctlBuffer = m_ctlBuffer.dropLastCharacters(1);
 			repaint();
 		} else {
 			const auto ch = juce::CharacterFunctions::toUpperCase(k.getTextCharacter());
-			if (ch >= 32 && ch < 127 && !k.getModifiers().isCommandDown() && !k.getModifiers().isCtrlDown() && m_ctlBuffer.length() < 8) {
+			if (ch >= 32 && ch < 127 && !k.getModifiers().isCommandDown() && !k.getModifiers().isCtrlDown() && (m_ctlFresh || m_ctlBuffer.length() < 12)) {
+				if (m_ctlFresh)
+					m_ctlBuffer.clear(); // typing over the old name
+				m_ctlFresh = false;
 				m_ctlBuffer += juce::String::charToString(ch);
 				repaint();
 			}
 		}
 		return true;
 	}
+	if (!juce::JUCEApplicationBase::isStandaloneApp())
+		return false; // in a DAW: not ours, so the DAW's computer MIDI keyboard and shortcuts keep working
 	const auto c = lemus::panel::usKey(k);
 	switch (lemus::panel::commonKey(k)) {
 	case lemus::panel::Common::Help:
 		m_showHelp = !m_showHelp;
+		m_helpPage = 0;
 		repaint();
 		return true;
 	case lemus::panel::Common::Escape:
 		m_showHelp = false;
+		m_helpPage = 0;
 		m_held.releaseAll(true);
 		repaint();
 		return true;
@@ -2917,5 +4293,7 @@ bool HardwareView::keyStateChanged(bool)
 
 void HardwareView::focusLost(FocusChangeType)
 {
+	if (m_ctlEditing) // the keys went elsewhere (the host, another window): keep what was typed and close the line, so the next click starts clean
+		commitControlText();
 	m_held.focusLost();
 }

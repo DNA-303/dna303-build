@@ -27,6 +27,7 @@ struct CpuLines {
 // into the same note, and what D16's Phoscyon sends for one.
 class MidiDriver {
 public:
+	MidiDriver() { m_held.reserve(256); m_waiting.reserve(256); } // no allocation on the audio thread while notes come and go
 	static constexpr int kAccentVelocity = 100;
 
 	const CpuLines &lines() const { return m_lines; }
