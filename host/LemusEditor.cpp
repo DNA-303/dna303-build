@@ -3268,7 +3268,7 @@ private:
 		items.push_back({"SOUND TIPS", kTips});
 		items.push_back({"ACID HISTORY", kHistory});
 		items.push_back({"ABOUT", kAbout});
-		openMenu(std::move(items), m_r.menu, true, [this](int id) {
+		openMenu(std::move(items), m_r.menu, true, [this, bar = this](int id) {
 			switch (id) {
 			case kHistory:
 				launchAt(std::make_unique<Scroller>(std::make_unique<TipsBox>(TipsBox::historyText()), getParentHeight() - getHeight() - 40), anchorOf(m_about));
@@ -3279,7 +3279,7 @@ private:
 			case kTuning:
 				m_tuneChooser = std::make_unique<juce::FileChooser>("Load a tuning (.scl or .tun)", juce::File(), "*.scl;*.tun");
 				m_tuneChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-				                           [safe = juce::Component::SafePointer<Bar>(this)](const juce::FileChooser &fc) {
+				                           [safe = juce::Component::SafePointer<Bar>(bar)](const juce::FileChooser &fc) {
 					                           if (safe == nullptr || !fc.getResult().existsAsFile())
 						                           return;
 					                           if (auto *tc = dynamic_cast<lemus::TuningClient *>(safe->m_proc.machineProcessor())) {
@@ -4270,10 +4270,10 @@ void LemusEditor::filesDropped(const juce::StringArray &files, int, int)
 	const auto *info = m_proc.machine();
 	if (info == nullptr)
 		return;
-	auto say = [this](const juce::String &text) {
+	auto say = [this, ed = this](const juce::String &text) {
 		m_flash = text;
 		m_flashUntil = juce::Time::currentTimeMillis() + 8000;
-		juce::MessageManager::callAsync([safe = juce::Component::SafePointer<LemusEditor>(this)] {
+		juce::MessageManager::callAsync([safe = juce::Component::SafePointer<LemusEditor>(ed)] {
 			if (safe != nullptr)
 				safe->showCurrentMachine();
 		});
