@@ -34,7 +34,7 @@ Source: "{#StageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef PresetsDir
-Source: "{#PresetsDir}\*.ro303"; DestDir: "{userappdata}\Lemus\Presets\tb303"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "{#PresetsDir}\*"; DestDir: "{userappdata}\Lemus\Presets\tb303"; Flags: onlyifdoesntexist uninsneveruninstall recursesubdirs createallsubdirs
 Source: "{#PresetsDir}\categories.txt"; DestDir: "{userappdata}\Lemus\Presets\tb303"; Flags: onlyifdoesntexist uninsneveruninstall skipifsourcedoesntexist
 #endif
 [Icons]

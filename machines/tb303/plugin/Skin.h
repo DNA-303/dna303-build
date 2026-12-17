@@ -44,6 +44,11 @@ constexpr bool kFlat = true;
 // under the keys keeps its grey and black print in both skins.
 inline bool inverted = false;  // an alternative skin is on
 inline uint32_t kPlateInk = 0xffffffff; // print on a dark keyboard plate
+inline bool acid = false; // ACID: a dark green top and a black keyboard plate with neon keys
+inline bool waldo = false; // WHERE'S WALDO?: a crowd of acid-house smileys on the face, a comic-book plate (WaldoArt.h)
+inline bool real = false;   // DNA REAL: DNA BLACK with photographic knobs, LEDs, switch caps and a grained silver plate (RealArt.h)
+inline bool ghibli = false; // LHASA: a painted sky with little Lhasa Apsos, a terracotta plate (GhibliArt.h)
+inline bool mc202 = false; // MC-202: grey face and plate, white print on both, white and black keys, pale-blue buttons
 inline bool gel = false; // COTTON CANDY: mylar top, baby-blue gel plate and knobs, glitter keys, angels (GelArt.h)
 inline bool darkBands = false; // light skin with black bands/label boxes (white text on them)
 inline bool japanese = false; // the NIHON skin: Japanese lettering (Japanese.h)
@@ -68,6 +73,26 @@ inline void apply(bool alt, uint32_t panel = 0xff000000, uint32_t ink = 0xffffff
 	kOrange = accent;
 }
 
+// MC-202: the five boxed areas round PATTERN CLEAR, RUN/STOP, FUNCTION, BACK and WRITE/NEXT / TAP are a light grey, with dark print.
+struct LightBox { float x0, y0, x1, y1; };
+inline constexpr LightBox kLightBoxes[5] = {{6.46f, 75.27f, 35.14f, 97.15f}, {6.46f, 97.99f, 35.14f, 131.95f}, {36.11f, 97.99f, 64.88f, 131.95f},
+                                            {264.64f, 75.27f, 293.28f, 97.05f}, {264.64f, 97.94f, 293.28f, 131.94f}};
+constexpr uint32_t kLightBoxFill = 0xffc4c8ca;
+inline bool inLightBox(const panel::Element &e)
+{
+	const float cx = 0.5f * (e.x0 + e.x1), cy = 0.5f * (e.y0 + e.y1);
+	for (const auto &b : kLightBoxes)
+		if (cx >= b.x0 && cx <= b.x1 && cy >= b.y0 && cy <= b.y1)
+			return true;
+	return false;
+}
+// MC-202: the black bands round the top of the keys (the note names, round the corner, through DOWN / UP / ACCENT / SLIDE) and the PITCH MODE block.
+inline bool inBlackBand(const panel::Element &e)
+{
+	const float cx = 0.5f * (e.x0 + e.x1), cy = 0.5f * (e.y0 + e.y1);
+	return (cx >= 36.2f && cx <= 201.0f && cy >= 75.2f && cy <= 79.5f) || (cx >= 36.2f && cx <= 65.0f && cy >= 75.2f && cy <= 97.3f) ||
+	       (cx >= 197.8f && cx <= 263.7f && cy >= 90.9f && cy <= 97.3f) || (cx >= 197.8f && cx <= 201.0f && cy >= 75.2f && cy <= 97.3f);
+}
 inline bool onSubpanel(const panel::Element &e) { return 0.5f * (e.y0 + e.y1) > kSubpanelTopMm; }
 
 inline uint32_t elementColour(const panel::Element &e)
@@ -77,12 +102,15 @@ inline uint32_t elementColour(const panel::Element &e)
 	if (onSubpanel(e) && e.type != PType::Case && e.type != PType::Region) {
 		// On the grey plate the printed key field is the plate itself, the bands go fully
 		// black and the print is plain black or white.
-		if (c == panel::c_key_white) return kSubpanel;
+		if (c == panel::c_key_white) return waldo ? 0xffe9dfc2 : acid ? 0xfff1f5ee : mc202 ? 0xfff4f6f7 : kSubpanel; // WALDO: a white keyboard on the dark plate
+		if (mc202 && c == panel::c_print_black && e.type == PType::LabelBox && !inLightBox(e)) return 0xff56585b; // MC-202: label tags are a darker tone of the plate, not black
+		if (mc202 && c == panel::c_print_black && inLightBox(e)) // dark print on the light boxes
+			return (e.type == PType::Fill || e.type == PType::LabelBox) ? 0xff000000u : 0xff1e1e20u;
 		if (darkPlate && c == panel::c_print_black) // bands stay black; black print becomes the light ink
 			return (e.type == PType::Fill || e.type == PType::LabelBox) ? 0xff000000u : kPlateInk;
 		if (c == panel::c_print_black) return 0xff000000;
-		if (c == panel::c_print_white) return 0xffffffff;
-		if (c == panel::c_print_orange) return kOrange;
+		if (c == panel::c_print_white) return mc202 && e.type != PType::LabelBox && e.type != PType::Fill && !inBlackBand(e) && !(e.y0 > 79.5f && e.y1 < 104.5f && e.x0 > 76.0f && e.x1 < 170.0f) ? 0xff1e1e20u : 0xffffffffu; // MC-202: print on the light plate is dark
+		if (c == panel::c_print_orange) return mc202 ? (e.y0 > 118.5f && e.y1 < 126.5f && e.x0 > 52.0f && e.x1 < 199.0f ? 0xffffffffu : 0xff3c3e41u) : kOrange; // MC-202: white on the black PATTERN band
 		return c;
 	}
 	const bool printBlack = c == panel::c_print_black, printWhite = c == panel::c_print_white;
@@ -106,7 +134,7 @@ inline uint32_t elementColour(const panel::Element &e)
 	case PType::Text:
 	case PType::Symbol:
 	case PType::Logo:
-		if (c == panel::c_print_orange) return kOrange;
+		if (c == panel::c_print_orange) return mc202 ? 0xffe8941cu : kOrange; // MC-202: the small labels are orange
 		return (printBlack || printWhite) ? kText : c;
 	default:
 		return c;
@@ -117,7 +145,7 @@ inline uint32_t elementColour(const panel::Element &e)
 inline uint32_t textColour(const panel::Element &e)
 {
 	if (onSubpanel(e)) {
-		if (e.textColour == panel::c_print_black) return darkPlate ? kPlateInk : 0xff000000;
+		if (e.textColour == panel::c_print_black) return mc202 && inLightBox(e) ? 0xff1e1e20u : darkPlate ? kPlateInk : 0xff000000;
 		if (e.textColour == panel::c_print_white) return 0xffffffff;
 		return e.textColour;
 	}

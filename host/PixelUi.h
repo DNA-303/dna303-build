@@ -27,13 +27,17 @@ inline constexpr SkinDef kSkins[] = {
     {"DNA BLACK", 0xff000000, 0xffffffff, 0xffff8c1a, 0xffb0b0b0}, // the original: black, white print, orange
     // The others are built from one hue each: the panel a very dark shade of it, the print a pale tint
     // of it (never pure white), the accent opposite or next to it on the colour wheel, and a light plate.
-    {"GRAPHITE", 0xff2a2826, 0xfff1ece4, 0xffff8c1a, 0xffdcd9d3},  // warm charcoal, ivory print, orange, off-white plate
+    {"GRAPHITE", 0xff2a2826, 0xfff1ece4, 0xfff08a24, 0xffdcd9d3},  // warm charcoal, ivory print, orange, off-white plate
     {"MIDNIGHT", 0xff0c1426, 0xffdde7f6, 0xfff2b441, 0xffb9c4d9},  // deep blue, icy print, amber, pale steel plate
     {"BONE", 0xff0a0807, 0xffe9dfc8, 0xffff6a2b, 0xffd9ceb4},      // near-black, cream print, vermilion, bone plate
-    {"COBALT", 0xff04070d, 0xffe6eefc, 0xff3d8bff, 0xffadbbd1},    // blue-black, cool white print, cobalt, blue-grey plate
-    {"ACID", 0xff000000, 0xffe4f2e0, 0xff39ff14, 0xffbcc8b6},      // pure black, pale green-white print, neon green, grey-green plate
-    {"COTTON CANDY", 0xffd2a2b4, 0xff24222a, 0xffb61e2e, 0xffa9d6f4, false, 0xff1f1c22}, // dusty rose panel, near-black print, bow red accent, baby-blue gel plate, black bands
-    {"NIHON", 0xff000000, 0xffffffff, 0xffe8341c, 0xffb0b0b0, true}, // your default dark skin, in Japanese lettering, vermilion accents
+    {"COBALT", 0xff070d1c, 0xffe6eefc, 0xff4a90ff, 0xffadbbd1},    // blue-black, cool white print, cobalt, blue-grey plate
+    {"ACID", 0xff000000, 0xffe4f2e0, 0xff7dff2e, 0xff3d3f3d},      // pure black top, pale green-white print, neon green, grey plate round a white keybed
+    {"COTTON CANDY", 0xffd2a2b4, 0xff24222a, 0xff9e1226, 0xfff5edf2, false, 0xff1f1c22}, // dusty rose panel, near-black print, bow red accent, baby-blue gel plate, black bands
+    {"NIHON", 0xff0b0908, 0xfff4ede0, 0xfff0482a, 0xffe6dcc6, true}, // sumi-ink black, washi-white print, vermilion accents, washi plate; Japanese lettering
+    {"WHERE'S WALDO?", 0xff16224f, 0xffeaf1ff, 0xffffb02e, 0xff5b616d, false, 0xff0d1330}, // a blue night, pale print, lamp-amber accents, a grey plate
+    {"FAUXNET", 0xffd9dadc, 0xff26344a, 0xffc4492a, 0xfffcfbf6, false, 0xff26344a}, // light grey bar, deep slate print, terracotta-red accent, terracotta plate (blue's opposite)
+    {"DNA REAL", 0xff000000, 0xffffffff, 0xffff8c1a, 0xffa3a4a7}, // DNA BLACK with photographic knobs, LEDs and switch caps, a grained silver plate (RealArt.h)
+    {"MC-202", 0xff757779, 0xffffffff, 0xff8fc1ea, 0xffc4c8ca, false, 0xff3f4144}, // a mid-grey micro-composer: grey face and plate, white print, amber slider stripes, dark heading bands, pale-blue buttons
 };
 inline constexpr int kSkinCount = int(sizeof(kSkins) / sizeof(kSkins[0]));
 
@@ -54,28 +58,41 @@ inline int &skinIndexRef()
 	return index;
 }
 inline int skinIndex() { return skinIndexRef(); }
-inline bool inverted() { return skinIndexRef() != 0; } // any skin but the original
+// INVERT ALL SKINS: one switch in the MENU's SKINS list swaps every skin's panel and print colours
+// (a dark skin becomes light, a light one dark). The painted LHASA scene keeps its own colours.
+inline bool &flipRef()
+{
+	static bool on = [] {
+		const auto f = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("Lemus").getChildFile("dna303-skin-flip.txt");
+		return f.existsAsFile() && f.loadFileAsString().trim() == "1";
+	}();
+	return on;
+}
+inline bool flipped() { return flipRef() && skinIndexRef() != 9 && skinIndexRef() != 8; } // LHASA and WALDO are picture skins, so they stay as drawn
+inline bool inverted() { return skinIndexRef() != 0 || flipped(); } // any skin but the original, or the original flipped
+inline uint32_t skinPanel(const SkinDef &d) { return flipped() ? d.ink : d.panel; }
+inline uint32_t skinInk(const SkinDef &d) { return flipped() ? d.panel : d.ink; }
 
 inline juce::Colour skinHover(const SkinDef &d)
 {
-	return juce::Colour(d.panel).interpolatedWith(juce::Colour(d.ink), 0.14f);
+	return juce::Colour(skinPanel(d)).interpolatedWith(juce::Colour(skinInk(d)), 0.14f);
 }
 inline const SkinDef &savedSkin() { return kSkins[skinIndexRef()]; }
-inline juce::Colour black{savedSkin().panel};
-inline juce::Colour white{savedSkin().ink};
+inline juce::Colour black{skinPanel(savedSkin())};
+inline juce::Colour white{skinInk(savedSkin())};
 inline juce::Colour grey{0xff8c8c8c};
-inline juce::Colour hover{skinIndex() == 0 ? juce::Colour(0xff2a2a2a) : skinHover(savedSkin())};
+inline juce::Colour hover{skinIndex() == 0 && !flipped() ? juce::Colour(0xff2a2a2a) : skinHover(savedSkin())};
 inline juce::Colour warn{savedSkin().accent};
 inline juce::Colour plate{savedSkin().plate};
 
 inline void applySkin(int i)
 {
 	const auto &d = kSkins[i];
-	black = juce::Colour(d.panel);
-	white = juce::Colour(d.ink);
+	black = juce::Colour(skinPanel(d));
+	white = juce::Colour(skinInk(d));
 	warn = juce::Colour(d.accent);
 	plate = juce::Colour(d.plate);
-	hover = i == 0 ? juce::Colour(0xff2a2a2a) : skinHover(d);
+	hover = i == 0 && !flipped() ? juce::Colour(0xff2a2a2a) : skinHover(d);
 }
 // Picks a skin and remembers it. Interface thread only.
 inline void setSkin(int i)
@@ -86,6 +103,16 @@ inline void setSkin(int i)
 	const auto f = skinFile();
 	f.getParentDirectory().createDirectory();
 	f.replaceWithText(juce::String(i));
+}
+
+// Turns INVERT ALL SKINS on or off and remembers it. Interface thread only.
+inline void setFlip(bool on)
+{
+	flipRef() = on;
+	applySkin(skinIndexRef());
+	const auto f = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("Lemus").getChildFile("dna303-skin-flip.txt");
+	f.getParentDirectory().createDirectory();
+	f.replaceWithText(on ? "1" : "0");
 }
 
 namespace detail {

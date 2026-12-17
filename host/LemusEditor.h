@@ -9,13 +9,17 @@
 // loaded, the editor is a thin
 // Lemus bar above the machine's own editor, and it takes the machine editor's size, resize limits
 // and aspect ratio (plus the bar).
-class LemusEditor final : public juce::AudioProcessorEditor, private juce::ChangeListener, private juce::ComponentListener {
+class LemusEditor final : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget, private juce::ChangeListener, private juce::ComponentListener {
 public:
 	explicit LemusEditor(LemusProcessor &);
 	~LemusEditor() override;
 
 	void paint(juce::Graphics &) override;
 	void resized() override;
+	// Drop the ROM image (or a zip holding it, or the folder that has it) on the plugin window: it is checked, copied into the ROM
+	// folder and the machine reloads with it.
+	bool isInterestedInFileDrag(const juce::StringArray &files) override;
+	void filesDropped(const juce::StringArray &files, int x, int y) override;
 
 	static constexpr int kBarHeight = 32;
 	static constexpr int kPickerWidth = 860, kPickerHeight = 520;

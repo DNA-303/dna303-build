@@ -10,6 +10,7 @@
 #include "lfo_divisions.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 
@@ -53,32 +54,92 @@ double polyBlep(double phase, double delta)
     }
     return 0.0;
 }
+// 6581-style 12-bit waveform DAC: an R-2R ladder whose 2R legs are 2.20 R, unterminated as in reSID's 6581 model. Normalised 0..1.
+const std::array<float, 4096>& sidDacTable()
+{
+	static const std::array<float, 4096> table = [] {
+		constexpr int bits = 12;
+		constexpr double R = 1.0, R2 = 2.20, inf = 1e6;
+		double vbit[bits];
+		for (int set = 0; set < bits; ++set) {
+			double vn = 1.0, rn = inf; // unterminated: bit 0's leg floats
+			for (int b = 0; b < set; ++b)
+				rn = rn == inf ? R + R2 : R + R2 * rn / (R2 + rn);
+			if (rn == inf) rn = R2;
+			else { rn = R2 * rn / (R2 + rn); vn = vn * rn / R2; }
+			for (int b = set + 1; b < bits; ++b) {
+				rn += R;
+				const double i = vn / rn;
+				rn = R2 * rn / (R2 + rn);
+				vn = rn * i;
+			}
+			vbit[set] = vn;
+		}
+		double total = 0;
+		for (double x : vbit) total += x;
+		std::array<float, 4096> t{};
+		for (int n = 0; n < 4096; ++n) {
+			double sum = 0;
+			for (int b = 0; b < bits; ++b)
+				if (n & (1 << b)) sum += vbit[b];
+			t[size_t(n)] = float(sum / total);
+		}
+		return t;
+	}();
+	return table;
+}
+
+
 // Band-limited SUB waveform morph. PolyBLEP corrects the discontinuities at each
 // saw, square, and variable-pulse edge while preserving the SUB's independent phase.
-double subMorphWave(double phase, double morph, double delta)
+// reverse: the waveform is read backwards (SOFT SYNC has turned the slave round). Read backwards, every
+// odd-symmetric shape (sine, saw, square) changes sign, the SID triangle (even) does not, and a narrow pulse
+// becomes a wide one; the band-limiting then runs forwards on the mirrored phase, so edges stay clean.
+double subMorphWave(double phase, double morph, double delta, bool sid = false, bool reverse = false)
 {
+    if (reverse)
+        phase = 1.0 - phase;
+    const double rs = reverse ? -1.0 : 1.0;
     phase -= std::floor(phase);
     morph = std::clamp(morph, 0.0, 1.0);
     delta = std::clamp(delta, 0.0, 0.5);
 
-    const double sine = std::sin(2.0 * kPi * phase);
+    const double sine = rs * std::sin(2.0 * kPi * phase);
 
     double saw = 2.0 * phase - 1.0;
     saw -= polyBlep(phase, delta);
+    saw *= rs;
 
     double square = phase < 0.5 ? 1.0 : -1.0;
     square += polyBlep(phase, delta);
     double halfCyclePhase = phase + 0.5;
     halfCyclePhase -= std::floor(halfCyclePhase);
     square -= polyBlep(halfCyclePhase, delta);
+    square *= rs;
 
-    const double pulseWidth = 0.5 - 0.4 * (morph - 2.0 / 3.0) * 3.0;
+    double pulseWidth = 0.5 - 0.4 * (morph - 2.0 / 3.0) * 3.0;
+    if (reverse)
+        pulseWidth = 1.0 - pulseWidth;
     double pulse = phase < pulseWidth ? 1.0 : -1.0;
     double pulseFallPhase = phase - pulseWidth;
     pulseFallPhase -= std::floor(pulseFallPhase);
     pulse += polyBlep(phase, delta);
     pulse -= polyBlep(pulseFallPhase, delta);
+    pulse *= rs;
 
+    if (sid) {
+        // SID flavour: the triangle (instead of the sine), saw and pulses go through the 12-bit 6581 DAC.
+        const auto &dac = sidDacTable();
+        const int idx = std::min(int(phase * 4096.0), 4095);
+        const int tri11 = phase < 0.5 ? int(phase * 4096.0) : 4095 - int(phase * 4096.0);
+        const double tri = 2.0 * double(dac[size_t(std::clamp(tri11 * 2, 0, 4095))]) - 1.0;
+        saw = rs * (2.0 * double(dac[size_t(idx)]) - 1.0 - polyBlep(phase, delta));
+        if (morph < 1.0 / 3.0)
+            return tri + (saw - tri) * (morph * 3.0);
+        if (morph < 2.0 / 3.0)
+            return saw + (square - saw) * ((morph - 1.0 / 3.0) * 3.0);
+        return square + (pulse - square) * ((morph - 2.0 / 3.0) * 3.0);
+    }
     if (morph < 1.0 / 3.0)
         return sine + (saw - sine) * (morph * 3.0);
     if (morph < 2.0 / 3.0)
@@ -281,7 +342,30 @@ struct Voice::Impl {
 	double phase = 0;   // 0..1 through the falling ramp
 	double vcoHz = 65.4;
     double subPhase = 0.0; // independent SUB phase, continuously tracks the live VCO frequency
+    bool subReverse = false; // SOFT SYNC: the SUB is running backwards (turned round by the main oscillator)
     double fmPhase = 0.0; // Independent phase for filter FM oscillator
+    // UNISON: up to six extra saws stacked on the main one, each its own free-running phase (fixed, spread-out starts).
+    double uniPhase[6] = {0.13, 0.47, 0.71, 0.29, 0.89, 0.59};
+    double uniSubPhase[6] = {0.31, 0.77, 0.05, 0.53, 0.91, 0.19};
+    // The sum of the extra copies of a waveform: each has its own free-running phase, detuned symmetrically around the main one
+    // (SPREAD sets how far), and wave(phase, step) gives its value (centred on zero, band-limited).
+    template <class F>
+    double unisonRun(double *phases, int voices, double spread01, double baseHz, F wave)
+    {
+        const int extras = std::clamp(voices, 1, 7) - 1;
+        const double cents = 70.0 * std::pow(std::clamp(spread01, 0.0, 1.0), 1.3);
+        const double outer = double((extras + 1) / 2); // how many steps out the farthest copy sits
+        double sum = 0.0;
+        for (int m = 0; m < extras; ++m) {
+            const double pos = (m % 2 == 0 ? -1.0 : 1.0) * double(m / 2 + 1) / outer;
+            const double dt = std::min(baseHz * std::exp2(pos * cents / 1200.0) * hv, 0.45);
+            double ph = phases[m] + dt;
+            ph -= std::floor(ph);
+            phases[m] = ph;
+            sum += wave(ph, dt);
+        }
+        return sum;
+    }
 	unsigned int mutateRng = 0x6D2B79F5u;
 	double mutateTimerA = 0.0, mutateTimerB = 0.0, mutateTimerC = 0.0;
 	double mutateTargetA = 0.0, mutateTargetB = 0.0, mutateTargetC = 0.0;
@@ -356,7 +440,9 @@ struct Voice::Impl {
 	}
 	static constexpr double kBandpassGain = 40.0;
 	static constexpr double kSemGain = 16.0;
+	static constexpr double kHpGain = 8.0; // HP: unity above the cutoff, in the level the low-pass has in its passband
 	SemBandpassState semBP;
+	SemBandpassState hpS; // the HP mode (filter mode 3)
 	SemBandpassState bpStageA, bpStageB; // BP mode: two cascaded symmetric 2-pole band-passes
 	double semResonanceSmooth = 0.0;
 	bool semResonanceInitialized = false;
@@ -552,16 +638,6 @@ struct Voice::Impl {
 	// w_z = I/(4 V_T C) for the 33 nF stages; the 18 nF bottom cap moves it by ~2 %.
 	static double ringHzForCurrent(double i) { return 0.692 * i / (2 * kVt * 33e-9) / (2 * kPi); }
 
-	// BP and SEM sweep the whole spectrum: the ladder's ring frequency, which the CUTOFF knob moves over
-	// about 262 Hz to 2.3 kHz at ENV MOD 0, is stretched on a log scale to about 30 Hz to 14 kHz (the envelope
-	// and accent sweeps stretch with it). The LP modes keep the 303's own range.
-	static double bandSweepHz(double ringHz)
-	{
-		constexpr double kLo = 262.0, kHi = 2300.0, kOutLo = 30.0, kOutHi = 14000.0;
-		static const double kExp = std::log(kOutHi / kOutLo) / std::log(kHi / kLo);
-		return kOutLo * std::exp(kExp * std::log(std::max(ringHz, 1.0) / kLo));
-	}
-
 	// Ladder current from the expo converter (§4.5). The cutoff pot (Thevenin vth, rth) drives
 	// I_E10 through R73 + TM3 into the reference node, one V_BE11 above node E; Q11 multiplies
 	// it by exp(V_R71/V_T). V_BE11 follows the ladder current (about 90 mV between 1 and 40 uA),
@@ -688,6 +764,13 @@ struct Voice::Impl {
 		const bool gateFall = !g && gateWas;
 		if (gateRise) {
 			pulse = pulseSec;
+			// UNISON: every new note starts its stacked voices from the same spread-out phases, so each note attacks alike
+			// instead of with whatever phases the last note left running (a slid note, with no gate edge, keeps flowing).
+			static constexpr double kUniStart[6] = {0.13, 0.47, 0.71, 0.29, 0.89, 0.59}, kUniSubStart[6] = {0.31, 0.77, 0.05, 0.53, 0.91, 0.19};
+			for (int u = 0; u < 6; ++u) {
+				uniPhase[u] = kUniStart[u];
+				uniSubPhase[u] = kUniSubStart[u];
+			}
 		}
 		gateWas = g;
 		gateIn = g;
@@ -1002,7 +1085,12 @@ struct Voice::Impl {
         const double rangedMeg = std::clamp(
             nodeE + (megUse - nodeE) * envRangeGain, 0.0, kV12);
 
-        envModThevenin(mutateEnvMod, rangedMeg, vth5, rth5);
+        double envCv = rangedMeg;
+        if (k.envInvert) { // ENV INVERT: the envelope's push is turned the other way about its resting value, so it pulls the cutoff down
+            const double rest = std::clamp(nodeE * (1.0 - envRangeGain), 0.0, kV12);
+            envCv = std::max(rest - (rangedMeg - rest), -0.5 * kV12);
+        }
+        envModThevenin(mutateEnvMod, envCv, vth5, rth5);
 		const double g5 = 1 / (rth5 + 220e3), g71 = 1 / 2.2e3;
 		vSum = (vth5 * g5 + sweepWiper * g72 + nodeE * g71) / (g5 + g72 + g71);
 		vR71 = vSum - nodeE;
@@ -1034,6 +1122,115 @@ struct Voice::Impl {
 
 	// ------------------------------------------------------------------ VCO (runs at fsv)
 	double tuneOct = 0;
+	double bendSm = 0; // the smoothed pitch bend, semitones
+
+	// SID oscillator state (main oscillator only; untouched while SID is off).
+	double sidPhase = 0;
+	double sidPwCoefHv = -1.0, sidPwCoef = 0.0;
+	double sidPwSm = -1; // the smoothed pulse width (a moving knob or LFO must not click the edges)
+	// 6581-style 12-bit waveform DAC: an R-2R ladder whose 2R legs are 2.20 R and whose
+	// end is not terminated, as in reSID's model of the 6581. Solved once, normalised 0..1.
+	static const std::array<float, 4096>& sidDac() { return sidDacTable(); }
+
+	// One SID sample (volts, same swing as the analog saw: 5.6..10.85 V). The 24-bit phase
+	// accumulator's top 12 bits pick the waveform value, saw through the DAC, pulse as a
+	// 12-bit compare against the pulse-width register. Edges are band-limited (polyBLEP).
+	// DIST: the saturator, before or after the filter. `u` is the signal in units of `xs` (the level where it just fills the stage); drive
+	// `d` pushes it into the curve; dividing by the curve's value at full drive keeps the peaks where they were, so more drive makes the
+	// sound denser and not much louder. A high-pass (TIGHT) ahead of the curve keeps the bass out of it, and a slow DC blocker follows
+	// (the asymmetric curves make a little DC). State per voice; the caller skips the whole thing at DIST 0.
+	double drLpPre = 0, drDcPre = 0, drLpPost = 0, drDcPost = 0;
+	static double driveCurve(int shape, double x)
+	{
+		switch (shape) {
+		case 1: return x / std::pow(1.0 + std::pow(std::abs(x), 3.0), 1.0 / 3.0);              // TRANSISTOR: a harder knee
+		case 2: return x >= 0 ? std::tanh(x) : 0.55 * std::tanh(x / 0.55);                       // ASYM: the two halves clip differently (even harmonics)
+		case 3: return std::sin(x);                                                              // FOLD: the wave folds back over itself
+		default: return std::tanh(x + 0.3) - std::tanh(0.3);                                     // TUBE: smooth, slightly lopsided
+		}
+	}
+	double driveStage(double x, double xs, double d, double norm, int shape, double tightCoef, double dcCoef, bool post)
+	{
+		double &lp = post ? drLpPost : drLpPre;
+		double &dc = post ? drDcPost : drDcPre;
+		double u = x / xs;
+		if (tightCoef > 0.0) {
+			lp += (u - lp) * tightCoef;
+			u -= lp;
+		}
+		double y = driveCurve(shape, d * u) / norm;
+		dc += (y - dc) * dcCoef;
+		return (y - dc) * xs;
+	}
+
+	// USER WAVE: a layer, played together with the SAW, SUB or SQR. Returns the layer's voltage swing (to be added to the main
+	// oscillator's voltage), already scaled by the USER LEVEL knob: zero when the switch is off or no table is loaded. Switch,
+	// table loaded or cleared or replaced is crossfaded over 5 ms so it never clicks; TABLE POS and the level are smoothed
+	// (8 ms and 5 ms).
+	const WaveTable *userCur = nullptr, *userFrom = nullptr;
+	double userXf = 1.0, userPosSm = -1.0, userCoefHv = -1.0, userPosCoef = 0.0, userXfStep = 0.0, userLvSm = -1.0, userLvCoef = 0.0;
+	double userLayer(const WaveTable *want, double pos, double level)
+	{
+		if (want != userCur) {
+			userFrom = userCur;
+			userCur = want;
+			userXf = 0.0;
+		}
+		if (userCur == nullptr && userXf >= 1.0) {
+			userLvSm = level;
+			return 0.0;
+		}
+		if (userCoefHv != hv) {
+			userCoefHv = hv;
+			userPosCoef = 1.0 - std::exp(-hv / 0.008);
+			userXfStep = hv / 0.005;
+			userLvCoef = 1.0 - std::exp(-hv / 0.005);
+		}
+		if (userPosSm < 0.0)
+			userPosSm = pos;
+		if (userLvSm < 0.0)
+			userLvSm = level;
+		userPosSm += (pos - userPosSm) * userPosCoef;
+		userLvSm += (level - userLvSm) * userLvCoef;
+		auto read = [&](const WaveTable *t) { return t != nullptr ? 0.5 * (10.85 - 5.6) * t->sample(userPosSm, phase, dphi) : 0.0; };
+		double out = read(userCur);
+		if (userXf < 1.0) {
+			userXf = std::min(1.0, userXf + userXfStep);
+			const double from = read(userFrom);
+			out = from + userXf * (out - from);
+		}
+		return out * userLvSm;
+	}
+
+	double sidStep(bool pulse, double pw)
+	{
+		const double d = std::min(vcoHz * hv, 0.45);
+		if (sidPwSm < 0) sidPwSm = pw;
+		if (sidPwCoefHv != hv) { sidPwCoefHv = hv; sidPwCoef = 1.0 - std::exp(-hv / 0.006); } // follows the oversampling, not the first rate seen
+		const double pwCoef = sidPwCoef;
+		sidPwSm += (pw - sidPwSm) * pwCoef;
+		pw = sidPwSm;
+		sidPhase += d;
+		sidPhase -= std::floor(sidPhase);
+		constexpr double lo = 5.6, span = 10.85 - 5.6;
+		double w;
+		if (pulse) {
+			const int reg = std::clamp(int(pw * 4096.0), 0, 4095);
+			const double edge = reg / 4096.0;
+			w = sidPhase >= edge ? 1.0 : 0.0;
+			if (reg > 0) {
+				double q = sidPhase - edge;
+				q -= std::floor(q);
+				w += 0.5 * polyBlep(q, d); // rising edge at the compare point
+			}
+			w -= 0.5 * polyBlep(sidPhase, d); // falling edge at the wrap
+			if (reg == 0) w = 1.0;      // the register at 0: the pulse stays high
+		} else {
+			w = double(sidDac()[size_t(std::min(int(sidPhase * 4096.0), 4095))]);
+			w -= 0.5 * polyBlep(sidPhase, d); // the wrap back to 0
+		}
+		return lo + span * w;
+	}
 	double sawHeld = 12.0; // one-sample hold so the polyBLEP can correct the sample before a reset
 	// The ramp for the last CV (and tuning): the pow is only redone when they change.
 	double rampCv = -1e9, rampTune = 0, rampScale = 0, rampCents = 0, ramp = 1, dphi = 0;
@@ -1360,6 +1557,30 @@ struct Voice::Impl {
 
 	// Trapezoidal two-integrator state-variable filter.
 	// The band output is selected for the SEM-inspired two-pole mode.
+	// The same filter's high-pass output: 12 dB/oct below the cutoff (HP = input - k band - low), k = 1/Q.
+	static double runSvfHp(SemBandpassState &state, double input, double cutoffHz, double k, double sampleRate,
+	                       double softLimit = 0.0)
+	{
+		const double fc = std::clamp(cutoffHz, 5.0, 0.40 * sampleRate);
+		const double g = std::tan(kPi * fc / sampleRate);
+		const double a1 = 1.0 / (1.0 + g * (g + k));
+		const double a2 = g * a1;
+		const double a3 = g * a2;
+
+		const double v3 = input - state.ic2eq;
+		const double v1 = a1 * state.ic1eq + a2 * v3;
+		const double v2 = state.ic2eq + a2 * state.ic1eq + a3 * v3;
+		const double hp = input - k * v1 - v2;
+
+		state.ic1eq = 2.0 * v1 - state.ic1eq;
+		state.ic2eq = 2.0 * v2 - state.ic2eq;
+		if (softLimit > 0.0) {
+			state.ic1eq = softLimit * std::tanh(state.ic1eq / softLimit);
+			state.ic2eq = softLimit * std::tanh(state.ic2eq / softLimit);
+		}
+		return hp;
+	}
+
 	static double runSemBandpass(SemBandpassState &state, double input,
 	                             double cutoffHz, double k, double sampleRate,
 	                             double softLimit = 0.0)
@@ -1792,7 +2013,7 @@ struct Voice::Impl {
 		}
 
 		// LP, original ladder BP, and the independent SEM-inspired BP.
-		const int requestedMode = std::clamp(filterMode, 0, 2);
+		const int requestedMode = std::clamp(filterMode, 0, 3);
 		if (requestedMode != filterModeActive) {
 			filterModeFrom = filterModeActive;
 			filterModeActive = requestedMode;
@@ -1812,6 +2033,10 @@ struct Voice::Impl {
 				semBP.ic1eq = 0.0;
 				semBP.ic2eq = 0.0;
 				semResonanceInitialized = false;
+			} else if (requestedMode == 3) {
+				hpS.ic1eq = 0.0;
+				hpS.ic2eq = 0.0;
+				semResonanceInitialized = false;
 			}
 		}
 
@@ -1820,9 +2045,11 @@ struct Voice::Impl {
 			(filterModeTransitionRemaining > 0 && filterModeFrom == 1);
 		const bool runSemBandpassMode = filterModeActive == 2 ||
 			(filterModeTransitionRemaining > 0 && filterModeFrom == 2);
+		const bool runHighpass = filterModeActive == 3 ||
+			(filterModeTransitionRemaining > 0 && filterModeFrom == 3);
 		double semCutoff = 0.0, semQ = 1.0, resShaped = 0.0;
-		if (runBandpass || runSemBandpassMode) {
-			semCutoff = bandSweepHz(ringHzForCurrent(iF));
+		if (runBandpass || runSemBandpassMode || runHighpass) {
+			semCutoff = ringHzForCurrent(iF);
 			const double semResonanceTarget =
 				std::clamp(resWiper * devilfishFeedback, 0.0, 1.0);
 			if (!semResonanceInitialized) {
@@ -1870,7 +2097,27 @@ struct Voice::Impl {
 				semBP, xIn, semCutoff, damping, fs, semLimit);
 		}
 
+		// HP: a 12 dB/oct high-pass on the same state-variable core, Butterworth (Q 0.707, -3 dB at the cutoff) with the
+		// resonance knob at 0, the resonance peak rising with it up to self-oscillation, as the SEM does.
+		double highpassOut = 0.0;
+		if (runHighpass) {
+			constexpr double hpQMin = 0.70710678;
+			const double hpQMax = extendedResonance ? 120.0 : 40.0;
+			double damping = 1.0 / (hpQMin * std::pow(hpQMax / hpQMin, std::min(resShaped / 0.9, 1.0)));
+			if (resShaped > 0.9)
+				damping -= (damping + 0.004) * (resShaped - 0.9) / 0.1;
+			// The sweep starts at the bottom of the audio range and climbs like a Juno's high-pass: the ladder's ring frequency
+			// (about 570 Hz with the cutoff knob down and a note playing, 4.9 kHz with it up) is turned into a position along
+			// the knob's travel, and that position runs from about 20 Hz to about 3 kHz, evenly spread over the knob
+			// (an envelope or accent can push it further up).
+			const double ringPos = std::max(0.0, std::log(std::max(semCutoff, 1.0) / 569.0) / std::log(8.65));
+			const double hpHz = 20.0 * std::pow(150.0, std::pow(ringPos, 0.6));
+			highpassOut = kHpGain * runSvfHp(hpS, xIn, hpHz, damping, fs, 0.85);
+		}
+
 		auto outputForMode = [&](int mode) -> double {
+			if (mode == 3)
+				return highpassOut;
 			if (mode == 1)
 				return bandpassOut;
 			if (mode == 2)
@@ -2168,6 +2415,8 @@ void Voice::prepare(double hostRate, int maxBlockSize)
 	m_stages = stages;
 	m_factor = 1 << stages;
 	m_rate = hostRate * m_factor;
+	m_warm.assign(size_t(hostRate * 0.0125) + 1, 0.0f);
+	m_warm.shrink_to_fit();
 	m_work.assign(8, 0.0f);
 	m_lfoBuffer.assign(size_t(std::max(0, maxBlockSize)) * 8u, 0.0f);
 	m_lfo2Buffer.assign(size_t(std::max(0, maxBlockSize)) * 8u, 0.0f);
@@ -2276,6 +2525,8 @@ void Voice::advanceLfoOne(int n, double bpm, int which)
             lfoHeld = nextRandom();
         }
     }
+    if (sampleCount > 0)
+        (which ? m_lfo2Last : m_lfoLast) = lfoBuffer[sampleCount - 1];
 }
 
 double Voice::latencySamples() const
@@ -2299,7 +2550,7 @@ void Voice::setStages(int stages)
 	const unsigned triggers = m_triggers;
 	const double vel = m_impl->auxEnvVelocity, midiVel = m_impl->midiVelocity;
 	const bool midiActive = m_impl->midiVelocityActive;
-	reset();
+	resetSliced(); // the settling runs over the next blocks (silent meanwhile) instead of all inside this one
 	if (lines.gate) {
 		m_lines = lines;
 		m_triggers = triggers;
@@ -2308,6 +2559,27 @@ void Voice::setStages(int stages)
 		m_impl->midiVelocityActive = midiActive;
 		m_retrigger = true; // the envelopes start again from the note's attack
 	}
+}
+
+// The same restart as reset(), but the settling (0.6 s of the circuit run with the gate off) is done in small slices, one per block,
+// so changing SMOOTH / POLY / QUALITY never costs one huge block. The voice is silent until it is done, then the held note starts.
+void Voice::resetSliced()
+{
+	auto &v = *m_impl;
+	const Calibration cal = v.cal;
+	const double rate = m_rate, host = m_hostRate;
+	SolverStats stats[kSolverCount];
+	std::copy(v.stats, v.stats + kSolverCount, stats);
+	*m_impl = Impl();
+	m_impl->cal = cal;
+	std::copy(stats, stats + kSolverCount, m_impl->stats);
+	m_impl->setRates(rate, host);
+	for (auto &d : m_decimators)
+		d.reset();
+	m_lines = CpuLines();
+	m_retrigger = false;
+	m_needsReset = false;
+	m_warmLeft = m_warm.empty() ? 0 : 48; // 48 slices of 12.5 ms = the 0.6 s the full settling takes
 }
 
 void Voice::reset()
@@ -2376,12 +2648,33 @@ Voice::Probe Voice::probe() const
 
 void Voice::render(float *out, int n, float *s1, float *tp6)
 {
+	if (m_warmLeft > 0 && !m_inWarmup) { // settling, a slice per block: silent, the gate held off while it runs
+		const CpuLines keepLines = m_lines;
+		const unsigned keepTriggers = m_triggers;
+		const bool keepRetrigger = m_retrigger;
+		m_lines = CpuLines();
+		m_inWarmup = true;
+		render(m_warm.data(), int(m_warm.size()));
+		m_inWarmup = false;
+		m_lines = keepLines;
+		m_triggers = keepTriggers;
+		m_retrigger = keepRetrigger;
+		--m_warmLeft;
+		std::fill(out, out + n, 0.0f);
+		if (s1) std::fill(s1, s1 + n, 0.0f);
+		if (tp6) std::fill(tp6, tp6 + n, 0.0f);
+		return;
+	}
 	if (m_needsReset && !m_inWarmup) {
 		m_needsReset = false;
 		reset();
 	}
 	auto &v = *m_impl;
 	Controls k = m_controls;
+	if (k.mpeCutoff != 0.0)
+		k.cutoff = std::clamp(k.cutoff + k.mpeCutoff, 0.0, 1.0);
+	if (k.mpeEnvMod != 0.0)
+		k.envMod = std::clamp(k.envMod + k.mpeEnvMod, 0.0, 1.0);
 	// The knobs through their dials (Calibration::cutoffDialLow ...).
 	const auto dial = [](double x, double lo, double hi) { return std::clamp((x - lo) / (hi - lo), 0.0, 1.0); };
 	k.resonance = dial(k.resonance, v.cal.resDialLow, v.cal.resDialHigh);
@@ -2391,19 +2684,53 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
 	k.decay = dial(k.decay, v.cal.decayDialLow, v.cal.decayDialHigh);
 	// TUNING: 50k B pot; the expo sees a fraction of its wiper (§3.2).
 	v.tuneOct = (taperB(k.tuning) - 0.5) * 2 * v.cal.tuningRangeCents / 1200;
+	const double tuneBase = v.tuneOct;
+	const double bendStep = 1 - std::exp(-v.hv * m_factor / 0.004); // 4 ms: a stream of bend messages glides
 	v.setVolume(k.volume);
 	const int waveformMode = std::clamp(k.waveformMode, 0, 2);
 	const bool square = waveformMode == 2;
+	const bool sidOn = k.sid;
+	const double sidPw = std::clamp(k.sidPulseWidth, 0.0, 1.0);
 	const double slideTau = 22e-3 * (1.0 + 5.0 * std::clamp(k.slideTime, 0.0, 1.0));
 	const double slideStep = 1 - std::exp(-v.hv / slideTau);
 	// Values that depend only on the controls: worked out once per call, not at every internal sample.
-	const double overdriveResistance = 222.2e3 / std::exp(k.overdrive * std::log(8.0));
+	const double overdriveResistance = 222.2e3; // the stock R62; DIST is a saturator now, not a lower input resistance
+	const double distAmount = std::clamp(k.overdrive, 0.0, 1.0);
+	const bool distOn = distAmount > 0.0;
+	const int distShape = std::clamp(k.driveShape, 0, 3);
+	const bool distPost = k.drivePost;
+	const double distDrive = distShape == 3 ? 1.0 + 5.0 * std::pow(distAmount, 1.2) : 1.0 + 24.0 * std::pow(distAmount, 1.6);
+	// Level: the stage is normalised so a signal of reference size (kDistRef, in stage units) keeps the same RMS level at every
+	// drive: turning DIST up changes the tone and not the loudness, and the first notch of the knob no longer jumps. (Dividing by
+	// the curve's full-scale value, as before, made quiet signals jump 10 to 20 dB louder.) kDistMatchDb then trims each filter
+	// mode to the loudness of the stage this one replaced, measured over the factory presets, ramped in over the first 30 % of the knob.
+	static const double kDistMatchDb[4] = {0.0, 0.8, 0.0, 0.0};
+	const double distMatch = std::pow(10.0, kDistMatchDb[std::clamp(k.filterMode, 0, 3)] * std::min(1.0, distAmount / 0.3) / 20.0);
+	double distNorm = 1.0;
+	if (distOn) {
+		constexpr double kDistRef = 0.5;
+		constexpr int kN = 64;
+		double acc = 0.0;
+		for (int i = 0; i < kN; ++i) {
+			const double c = Voice::Impl::driveCurve(distShape, distDrive * kDistRef * std::sin(6.283185307179586 * (i + 0.5) / kN));
+			acc += c * c;
+		}
+		distNorm = std::max(1e-3, std::sqrt(acc / kN) / (kDistRef * 0.7071067811865476)) * distMatch;
+	}
+	const double distTight = distOn && k.driveTight > 0.0 ? 1.0 - std::exp(-6.283185307 * 15.0 * std::pow(40.0, std::clamp(k.driveTight, 0.0, 1.0)) * v.h) : 0.0;
+	const double distDc = distOn ? 1.0 - std::exp(-6.283185307 * 8.0 * v.h) : 0.0;
 	const double octaveRatio = std::exp2(double(std::clamp(k.subOctave, -2, 2)));
 	const double fineCents = (std::clamp(k.subFineTune, 0.0, 1.0) - 0.5) * 200.0;
 	const double fineRatio = std::exp2(fineCents / 1200.0);
 	const double subLevelNow = std::clamp(k.subLevel, 0.0, 1.0);
 	const bool subHeard = k.subSync || subLevelNow > 0.0; // SUB LEVEL 0 adds exactly nothing: skip the SUB's waveform
 	for (int s = 0; s < n; ++s) {
+		if (k.pitchBend != 0.0 || v.bendSm != 0.0) { // pitch wheel / MPE; exactly nothing while it is at rest
+			v.bendSm += (k.pitchBend - v.bendSm) * bendStep;
+			if (k.pitchBend == 0.0 && std::fabs(v.bendSm) < 1e-6)
+				v.bendSm = 0.0;
+			v.tuneOct = tuneBase + v.bendSm / 12.0;
+		}
 		v.controlStep(k, m_lines, m_retrigger);
 		m_retrigger = false;
 		const double lfoDepth = std::clamp(k.lfoDepth, 0.0, 1.0);
@@ -2447,6 +2774,10 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
 				? v.iAttPrev + (v.iAttNow - v.iAttPrev) * frac // VCA ATTACK: the pad envelope
 				: k.drone ? std::max(iAbcShaped, v.iAbcPeak) : iAbcShaped; // DRONE: the VCA never closes
 			// VCO at twice the internal rate, halved by a half-band filter.
+			const bool userWaveOn = k.userWave && k.userTable != nullptr && k.userTable->valid();
+			const int uniVoices = std::clamp(k.unisonVoices, 1, 7);
+			const bool uniOn = uniVoices > 1 && waveformMode != 1; // SUB mode stacks the sub oscillator instead (below)
+			const double uniScale = 1.0 / std::sqrt(double(uniVoices));
             for (int o = 0; o < 2; ++o) {
                 // Slide RC on the CV, then the saw and (always running) the square shaper.
                 if (m_lines.slide)
@@ -2468,9 +2799,53 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
 
                 // The square shaper runs even in SAW so that switching to SQUARE finds it settled. In POLY (lite) it
                 // is left alone while SAW is selected: its state simply waits where it stopped.
-                const double sq = (square || !k.lite) ? v.squareStep(saw, square, overdriveResistance) : saw;
-                const double mainOsc = waveformMode == 1 ? kVref : (square ? sq : saw);
-                const double baseVcoHz = v.vcoHz / lfoVcoRatio;
+                // SID: the transistor shaper (the costly Newton solve) is skipped; its state waits where it stopped.
+                const double sq = (!sidOn && (square || !k.lite)) ? v.squareStep(saw, square, overdriveResistance) : saw;
+                double mainOsc = waveformMode == 1 ? kVref : (square ? sq : saw);
+                if (sidOn && waveformMode != 1)
+                    mainOsc = v.sidStep(square, sidPw);
+                // USER WAVE: a layer on top of whichever wave is chosen (SAW, SUB or SQR). The saw's own ramp phase drives the table, so pitch, slide, LFO, pitch envelope and sync all work as for the saw
+                mainOsc += v.userLayer(userWaveOn ? k.userTable : nullptr, k.userPosLfo == 0 ? k.userPos : std::clamp(k.userPos + (k.userPosLfo == 1 ? lfoAmount : lfo2Amount), 0.0, 1.0), std::clamp(k.userLevel, 0.0, 1.0));
+                // UNISON: copies of the main waveform, detuned and mixed in; scaled so the stack's loudness stays about level
+                if (uniOn) {
+                    constexpr double centre = 0.5 * (10.85 + 5.6), jump = 10.85 - 5.6;
+                    double extra;
+                    if (sidOn) {
+                        const double pw = v.sidPwSm < 0 ? sidPw : v.sidPwSm;
+                        extra = v.unisonRun(v.uniPhase, uniVoices, k.unisonSpread, v.vcoHz, [&](double ph, double dt) {
+                            double w;
+                            if (square) {
+                                const int reg = std::clamp(int(pw * 4096.0), 0, 4095);
+                                const double edge = reg / 4096.0;
+                                w = ph >= edge ? 1.0 : 0.0;
+                                if (reg > 0) { double q = ph - edge; q -= std::floor(q); w += 0.5 * polyBlep(q, dt); }
+                                w -= 0.5 * polyBlep(ph, dt);
+                                if (reg == 0) w = 1.0;
+                            } else {
+                                w = double(Voice::Impl::sidDac()[size_t(std::min(int(ph * 4096.0), 4095))]) - 0.5 * polyBlep(ph, dt);
+                            }
+                            return jump * (w - 0.5);
+                        });
+                    } else if (square) {
+                        constexpr double amp = 1.66; // the square shaper's swing is about 3.3 V
+                        extra = v.unisonRun(v.uniPhase, uniVoices, k.unisonSpread, v.vcoHz, [&](double ph, double dt) {
+                            double q = ph - 0.5; q -= std::floor(q);
+                            return (ph < 0.5 ? amp : -amp) + amp * polyBlep(ph, dt) - amp * polyBlep(q, dt);
+                        });
+                    } else {
+                        extra = v.unisonRun(v.uniPhase, uniVoices, k.unisonSpread, v.vcoHz, [&](double ph, double dt) { return 0.5 * jump * (1.0 - 2.0 * ph) + 0.5 * jump * polyBlep(ph, dt); });
+                    }
+                    if (userWaveOn) { // the user wave's layer is stacked too, at its own level
+                        const WaveTable *tbl = k.userTable;
+                        extra += v.userLvSm * v.unisonRun(v.uniPhase, uniVoices, k.unisonSpread, v.vcoHz, [&](double ph, double dt) { return 0.5 * jump * tbl->sample(v.userPosSm, ph, dt); });
+                    }
+                    mainOsc = centre + ((mainOsc - centre) + extra) * uniScale;
+                }
+                // The main oscillator's own pitch envelope is divided out, so the SUB follows only the SUB PITCH ENV.
+                const double envNorm = std::abs(v.cal.megPeakV) > 1e-12 ? std::clamp(v.meg / v.cal.megPeakV, 0.0, 1.0) : 0.0;
+                const double mainEnvRatio = (k.pitchEnv != 0.0 && std::abs(v.cal.vcoScale) > 1e-12) ? std::exp2(k.pitchEnv * 2.0 * envNorm) : 1.0;
+                const double subEnvRatio = k.subPitchEnv != 0.0 ? std::exp2(std::clamp(k.subPitchEnv, -1.0, 1.0) * 2.0 * envNorm) : 1.0;
+                const double baseVcoHz = v.vcoHz / (lfoVcoRatio * mainEnvRatio);
                 // SUB SYNC: the SUB becomes a hard-synced slave of the main oscillator. Its own
                 // pitch moves away from the master's (an interval above it, swept further up by the
                 // filter's decay envelope on every note, and SUB FINE spans +-1.5 octaves instead
@@ -2484,11 +2859,18 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
                         (std::clamp(k.subFineTune, 0.0, 1.0) - 0.5) * 3.0;
                 }
                 const double subHz = baseVcoHz * octaveRatio *
-                    (k.subSync ? std::exp2(syncOctaves) : fineRatio) * lfoSubRatio;
-                if (k.subSync && mainVcoReset)
+                    (k.subSync ? std::exp2(syncOctaves) : fineRatio) * lfoSubRatio * subEnvRatio;
+                // HARD sync resets the slave to zero at every main-oscillator cycle; SOFT sync does not reset it, it
+                // turns it round (the slave's ramp changes direction), so the slave's waveform stays continuous.
+                const bool softSync = k.subSync && k.softSync;
+                if (!softSync)
+                    v.subReverse = false;
+                if (k.subSync && !softSync && mainVcoReset)
                     v.subPhase = 0.0;
                 else {
-                    v.subPhase += subHz * v.hv;
+                    if (softSync && mainVcoReset)
+                        v.subReverse = !v.subReverse;
+                    v.subPhase += (v.subReverse ? -subHz : subHz) * v.hv;
                     v.subPhase -= std::floor(v.subPhase);
                 }
                 const double subDelta = std::min(subHz * v.hv, 0.5);
@@ -2496,10 +2878,16 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
                 // at least a sawtooth, whose rich harmonics are what a hard-sync sweep is made of.
                 double mixedOsc = mainOsc;
                 if (subHeard) {
-                    const double subWave = subMorphWave(v.subPhase, k.subSync ? std::max(k.subWaveMorph, 1.0 / 3.0) : k.subWaveMorph, subDelta);
+                    const double subWave = subMorphWave(v.subPhase, k.subSync ? std::max(k.subWaveMorph, 1.0 / 3.0) : k.subWaveMorph, subDelta, sidOn, v.subReverse);
                     const double subAmplitude = 0.5 * (10.85 - 5.6);
                     const double subOsc = subAmplitude * subWave;
-                    mixedOsc = mainOsc + (k.subSync ? 0.6 + 0.4 * subLevelNow : subLevelNow) * subOsc;
+                    const double subGain = k.subSync ? 0.6 + 0.4 * subLevelNow : subLevelNow;
+                    double subExtra = 0.0;
+                    if (uniVoices > 1 && waveformMode == 1) // the SUB waveform: stack the sub oscillator itself
+                        subExtra = v.unisonRun(v.uniSubPhase, uniVoices, k.unisonSpread, subHz, [&](double ph, double dt) {
+                            return subGain * subAmplitude * subMorphWave(ph, k.subSync ? std::max(k.subWaveMorph, 1.0 / 3.0) : k.subWaveMorph, dt, sidOn, false);
+                        });
+                    mixedOsc = mainOsc + (subGain * subOsc + subExtra) * (subExtra != 0.0 ? uniScale : 1.0);
                 }
                 v.vcoBuf[o] = float(mixedOsc);
 			}
@@ -2536,7 +2924,9 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
             const double inputResistance = overdriveResistance;
             const double i17 = (osc - kVref - v.c17) / inputResistance;
 			v.c17 += v.h / 1e-6 * i17;
-			const double xIn = 2.2e3 * i17;
+			double xIn = 2.2e3 * i17;
+			if (distOn && !distPost) // DIST before the filter: on its input (peak about 0.35 V)
+				xIn = v.driveStage(xIn, 0.35, distDrive, distNorm, distShape, distTight, distDc, false);
             const double mutateAmount = std::clamp(k.mutate, 0.0, 1.0);
             const double mutateResonanceWave =
                 0.50 * v.mutateNoiseA + 0.20 * v.mutateNoiseB + 0.30 * v.mutateNoiseC;
@@ -2544,6 +2934,8 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
                 ? std::clamp(k.resonance + 0.15 * mutateAmount * mutateResonanceWave, 0.0, 1.0)
                 : k.resonance;
             const double vcf = v.vcfStep(xIn, iF, mutateResonance, k.accentSweepMode,v.accent, k.extendedResonance, k.feedback, k.filterSlope, k.filterMode, k.filterType);
+			if (distOn && distPost) // DIST after the filter, before the VCA (peak about 2.5 V)
+				v.vcfOut = v.driveStage(v.vcfOut, 2.0, distDrive, distNorm, distShape, distTight, distDc, true);
 			const double auxVcaDepth = std::clamp(k.auxVca, -1.0, 1.0);
 			const double auxVcaAmount = auxVcaDepth * auxEnvelope * std::log(4.0);
 			const double auxVcaGain = auxVcaAmount == 0.0 ? 1.0 : std::exp(auxVcaAmount);

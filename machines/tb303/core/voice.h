@@ -3,6 +3,7 @@
 #include "midi.h"
 #include "oversampler.h"
 #include "solver_stats.h"
+#include "wavetable.h"
 
 #include <memory>
 #include <cstdint>
@@ -33,7 +34,13 @@ struct Controls {
     double fmWaveMorph = 0.0; // 0 = sine, 1/3 = saw, 2/3 = square, 1 = pulse
         double keyTrack = 0.0; // Filter keyboard tracking; 0 = off, 1 = full octave tracking
     double pitchEnv = 0.0; // Oscillator pitch follows the main (decay) envelope: bipolar, +-2 octaves at full; 0 = off
-    double overdrive = 0.0;
+    double overdrive = 0.0; // DIST: how hard the signal is driven into the saturator, 0 = off (the stage is skipped, bit-identical to no stage)
+    int driveShape = 0;     // the saturation curve: 0 TUBE, 1 TRANSISTOR, 2 ASYM, 3 FOLD
+    bool envInvert = false; // ENV INVERT: the filter envelope closes the filter from where the knobs set it, instead of opening it
+    bool drivePost = false; // the saturator sits after the filter (false: before it, on the filter's input)
+    double driveTight = 0.0; // a high-pass ahead of the saturator that keeps the bass clear: 0 off, 1 about 600 Hz
+    int unisonVoices = 1;    // UNISON: how many saws are stacked on the main oscillator (1 = off, up to 7)
+    double unisonSpread = 0.0; // SPREAD: how far the stacked saws are detuned, 0..1 (about 70 cents at full)
     double mutate = 0.0; // Slow, correlated circuit-control drift; 0 = unchanged
 	double decay = 0.5;
     double accentDecay = 0.0;
@@ -46,7 +53,16 @@ bool square = false;
     int subOctave = 0; // -2..+2 octaves relative to the main VCO
     double subFineTune = 0.5; // normalized bipolar control; 0.5 = unison
     double subWaveMorph = 0.0; // 0 = sine, 1/3 = saw, 2/3 = square, 1 = pulse
-    bool subSync = false;
+    bool subSync = false;   // the SUB is synced to the main oscillator...
+    bool softSync = false;  // ...softly (it is turned round at each main cycle) instead of hard (reset to zero)
+    bool userWave = false;                // the user's wavetable is mixed in as a layer with the SAW, SUB or SQR
+    double userPos = 0.0;                 // which frame of it, 0..1
+    int userPosLfo = 0;                   // 0 = none, 1 = LFO 1, 2 = LFO 2 moves the frame (by the LFO's own depth)
+    double userLevel = 0.5;               // how loud the user wave layer is mixed in with the SAW / SUB / SQR (0..1)
+    const WaveTable *userTable = nullptr; // owned by the processor, which keeps it alive while it can be read
+    double subPitchEnv = 0.0; // the SUB's own pitch envelope (the filter decay envelope), bipolar, +-2 octaves; 0 = off
+    bool sid = false;       // main oscillator: C64 SID (6581-style) saw / pulse instead of the analog ramp / shaper
+    double sidPulseWidth = 0.5; // SID pulse width, 0..1 (12-bit on the chip)
     double lfoRate = 0.25;       // Normalized rate control
     int lfoWave = 0; // 0 sine, 1 triangle, 2 saw, 3 square, 4 random, 5 noise      // Triangle to saw to square to sample-and-hold
     double lfoDepth = 0.0;      // Zero preserves existing sound
@@ -61,13 +77,17 @@ bool square = false;
     int sweepSpeed = 1; // 0 = Fast, 1 = Normal, 2 = Slow
     int accentSweepMode = 2; // 0 = Off/High Resonance, 1 = Sweep/High Resonance, 2 = Sweep/Normal Resonance
     int filterSlope = 1; // 0 = 12 dB/oct, 1 = 24 dB/oct, 2 = 48 dB/oct
-int filterMode = 0; // 0 = Lowpass, 1 = Bandpass, 2 = SEM BP
+int filterMode = 0; // 0 = Lowpass, 1 = Bandpass, 2 = SEM BP, 3 = High-pass (12 dB/oct)
 int vcaAttackDest = 0; // 0 = VCA, 1 = filter, 2 = both
 double vcfAttack = 0.0; // VCF ATTACK in seconds; 0 = the 303's own filter envelope
 bool lite = false; // POLY: leave out work whose result is not heard (see render)
 double vcaAttack = 0.0; // VCA ATTACK in seconds; 0 = the 303's own envelope
 bool drone = false; // DRONE: the VCA is held open for ever
 int filterType = 0; // 0 = 303 diode ladder, 1 = OTA ladder, 2 = Moog ladder (low-pass only)
+// Live performance offsets (pitch wheel, MPE): all zero leaves the sound exactly as it was.
+double pitchBend = 0.0;  // semitones; the voice smooths it so a stepped stream of bend messages glides
+double mpeCutoff = 0.0;  // added to the CUT OFF knob (0..1 scale), MPE slide
+double mpeEnvMod = 0.0;  // added to the ENV MOD knob (0..1 scale), MPE pressure
 };
 
 // Unit-to-unit and calibration constants: the trimmers and the parts whose values the
@@ -200,6 +220,10 @@ public:
 	void advanceLfo(int n, double bpm);
 	void advanceLfoOne(int n, double bpm, int which);
 	void reset();
+	bool warming() const { return m_warmLeft > 0; }
+	double lfoPhase(int which) const { return which ? m_lfo2Phase : m_lfoPhase; }
+	float lfoOut(int which) const { return which ? m_lfo2Last : m_lfoLast; } // the LFO's value at the end of the last block (-1..1)
+	void retrigger() { m_retrigger = true; } // ENV LOOP: the envelopes start again from their attack, the note goes on
 	void setControls(const Controls &c) { m_controls = c; }
 	const Controls &controls() const { return m_controls; }
 	void setCalibration(const Calibration &c);
@@ -242,12 +266,16 @@ private:
 	unsigned m_triggers = 0;
 	bool m_retrigger = false;
 	bool m_needsReset = false, m_inWarmup = false;
+	int m_warmLeft = 0;           // slices of the circuit's settling still to run (after a change of oversampling)
+	std::vector<float> m_warm;    // the slice's scratch, sized in prepare() so nothing is allocated on the audio thread
+	void resetSliced();           // like reset(), but the settling is spread over the next blocks
 	long m_restarts = 0;
 	double m_hostRate = 44100, m_rate = 176400;
 	int m_factor = 4;
 	int m_stages = 2, m_baseStages = 2;
 	Decimator m_decimators[4];
 	std::vector<float> m_work;
+	float m_lfoLast = 0.0f, m_lfo2Last = 0.0f;
 	std::vector<float> m_lfoBuffer;
 	double m_lfoPhase = 0.0;
 	float m_lfoHeld = 0.0f;

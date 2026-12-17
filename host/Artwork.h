@@ -195,7 +195,9 @@ public:
 	}
 	const std::vector<Mark> &marks() const { return m_marks; }
 	bool empty() const { return m_marks.empty(); }
-	void addMark(Mark m) { m_marks.push_back(std::move(m)); }
+
+	// Add a baked mark, used by plugin builds that embed artwork instead of reading an artwork pack.
+	void addMark(Mark mark) { m_marks.push_back(std::move(mark)); }
 
 private:
 	// Every element with an id is a mark, groups included (editors wrap everything in layers,

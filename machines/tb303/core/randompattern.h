@@ -8,16 +8,64 @@
 
 #include "machine.h"
 
+#include <algorithm>
 #include <random>
 #include <vector>
 
 namespace tb303 {
 
-inline std::vector<Machine::Step> randomPattern(std::mt19937 &rng)
+// The scales the pattern generators can draw from (semitones above the root, C). Index 0 is the original acid
+// minor pentatonic, with exactly the original note weights; the others pick from the scale's own notes.
+struct ScaleDef {
+	const char *name;
+	std::vector<int> degrees;
+};
+inline const std::vector<ScaleDef> &scales()
+{
+	static const std::vector<ScaleDef> list = {
+		{"ACID MINOR PENT", {0, 3, 5, 7, 10}},
+		{"MINOR", {0, 2, 3, 5, 7, 8, 10}},
+		{"DORIAN", {0, 2, 3, 5, 7, 9, 10}},
+		{"PHRYGIAN", {0, 1, 3, 5, 7, 8, 10}},
+		{"MIXOLYDIAN", {0, 2, 4, 5, 7, 9, 10}},
+		{"LYDIAN", {0, 2, 4, 6, 7, 9, 11}},
+		{"MAJOR", {0, 2, 4, 5, 7, 9, 11}},
+		{"LOCRIAN", {0, 1, 3, 5, 6, 8, 10}},
+		{"HARMONIC MINOR", {0, 2, 3, 5, 7, 8, 11}},
+		{"HIJAZ (PHRYG DOM)", {0, 1, 4, 5, 7, 8, 10}},
+		{"EGYPTIAN (DBL HARM)", {0, 1, 4, 5, 7, 8, 11}},
+		{"EGYPTIAN PENT", {0, 2, 5, 7, 10}},
+		{"HUNGARIAN MINOR", {0, 2, 3, 6, 7, 8, 11}},
+		{"HIRAJOSHI", {0, 2, 3, 7, 8}},
+		{"IN SEN", {0, 1, 5, 7, 10}},
+		{"WHOLE TONE", {0, 2, 4, 6, 8, 10}},
+		{"BLUES", {0, 3, 5, 6, 7, 10}},
+	};
+	return list;
+}
+inline int scaleCount() { return int(scales().size()); }
+inline const ScaleDef &scaleAt(int i) { return scales()[size_t(std::clamp(i, 0, scaleCount() - 1))]; }
+
+// The note pool of a scale for RANDOM: the root is heaviest, the fifth and the third next, the rest once, and
+// the octave once.
+inline std::vector<int> scaleBody(int scale)
+{
+	std::vector<int> body;
+	for (int d : scaleAt(scale).degrees) {
+		const int w = d == 0 ? 4 : (d == 7 || d == 3 || d == 4) ? 2 : 1;
+		for (int k = 0; k < w; ++k)
+			body.push_back(d);
+	}
+	body.push_back(12);
+	return body;
+}
+
+inline std::vector<Machine::Step> randomPattern(std::mt19937 &rng, int scale = 0)
 {
 	auto chance = [&](double p) { return std::uniform_real_distribution<double>(0.0, 1.0)(rng) < p; };
 	// C, D#, F, G, A# and C' as the body (C weighted most), D and G# as passing tones.
-	static const int body[] = {0, 0, 0, 0, 3, 3, 5, 5, 7, 7, 10, 10, 12, 2, 8};
+	static const int bodyAcid[] = {0, 0, 0, 0, 3, 3, 5, 5, 7, 7, 10, 10, 12, 2, 8};
+	const std::vector<int> bodyScale = scale > 0 ? scaleBody(scale) : std::vector<int>();
 	for (int attempt = 0; attempt < 50; ++attempt) {
 		std::vector<Machine::Step> steps(16);
 		int notes = 0, accents = 0;
@@ -34,7 +82,8 @@ inline std::vector<Machine::Step> randomPattern(std::mt19937 &rng)
 				continue;
 			}
 			st.time = Machine::Step::Note;
-			st.key = uint8_t(body[std::uniform_int_distribution<int>(0, int(sizeof(body) / sizeof(body[0])) - 1)(rng)]);
+			st.key = scale > 0 ? uint8_t(bodyScale[std::uniform_int_distribution<size_t>(0, bodyScale.size() - 1)(rng)])
+			                   : uint8_t(bodyAcid[std::uniform_int_distribution<int>(0, int(sizeof(bodyAcid) / sizeof(bodyAcid[0])) - 1)(rng)]);
 			if (st.key == 12 && chance(0.5))
 				st.key = 0;
 			const double o = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
@@ -59,8 +108,13 @@ inline std::vector<Machine::Step> randomPattern(std::mt19937 &rng)
 // WILD: the same kind of pattern, but the pitch goes everywhere: all thirteen keys, DOWN and UP
 // on most steps (so the line leaps between the low octave and the high one), fewer rests, more
 // accents and slides.
-inline std::vector<Machine::Step> wildPattern(std::mt19937 &rng)
+inline std::vector<Machine::Step> wildPattern(std::mt19937 &rng, int scale = 0)
 {
+	std::vector<int> pool;
+	if (scale > 0) { // the scale's own notes across the whole keyboard, the octave included
+		pool = scaleAt(scale).degrees;
+		pool.push_back(12);
+	}
 	auto chance = [&](double p) { return std::uniform_real_distribution<double>(0.0, 1.0)(rng) < p; };
 	for (int attempt = 0; attempt < 50; ++attempt) {
 		std::vector<Machine::Step> steps(16);
@@ -78,7 +132,8 @@ inline std::vector<Machine::Step> wildPattern(std::mt19937 &rng)
 				continue;
 			}
 			st.time = Machine::Step::Note;
-			st.key = uint8_t(std::uniform_int_distribution<int>(0, 12)(rng));
+			st.key = scale > 0 ? uint8_t(pool[std::uniform_int_distribution<size_t>(0, pool.size() - 1)(rng)])
+			                   : uint8_t(std::uniform_int_distribution<int>(0, 12)(rng));
 			const double o = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
 			st.down = o < 0.32;
 			st.up = !st.down && o < 0.67;
@@ -91,18 +146,19 @@ inline std::vector<Machine::Step> wildPattern(std::mt19937 &rng)
 		if (notes >= 10 && down >= 3 && up >= 3)
 			return steps;
 	}
-	return randomPattern(rng);
+	return randomPattern(rng, scale);
 }
 
 // SAFE: very tame. A short phrase that stays close to one root, moves by small steps, mostly
 // repeats the root, keeps to the plain octave and has few accents and slides. The root is C most of
 // the time (about two in three patterns); otherwise it is one of the other friendly roots.
-inline std::vector<Machine::Step> safePattern(std::mt19937 &rng)
+inline std::vector<Machine::Step> safePattern(std::mt19937 &rng, int scaleIdx = 0)
 {
 	auto chance = [&](double p) { return std::uniform_real_distribution<double>(0.0, 1.0)(rng) < p; };
 	static const int roots[] = {2, 3, 5, 7, 8, 10}; // D, D#, F, G, G#, A#
 	const int root = chance(0.65) ? 0 : roots[std::uniform_int_distribution<int>(0, 5)(rng)];
-	static const int scale[] = {0, 3, 5, 7, 10}; // minor pentatonic degrees above the root
+	const std::vector<int> &scale = scaleAt(scaleIdx).degrees; // minor pentatonic degrees above the root unless another scale is chosen
+	const int top = int(scale.size()) - 1;
 	std::vector<Machine::Step> steps(16);
 	int degree = 0, accents = 0;
 	for (int i = 0; i < 16; ++i) {
@@ -122,7 +178,7 @@ inline std::vector<Machine::Step> safePattern(std::mt19937 &rng)
 		if (chance(0.5))
 			degree = 0;
 		else
-			degree = std::clamp(degree + (chance(0.5) ? 1 : -1), 0, 4);
+			degree = std::clamp(degree + (chance(0.5) ? 1 : -1), 0, top);
 		const int semis = root + scale[degree];
 		st.time = Machine::Step::Note;
 		st.key = uint8_t(semis % 12);

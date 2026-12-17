@@ -61,6 +61,23 @@ public:
 	// what went wrong. A load into a playing instance holds the audio for the moment it takes.
 	juce::String saveStateTo(const juce::File &file);
 	juce::String loadStateFrom(const juce::File &file);
+	// Loads a random preset from this machine's preset folder (not the one already loaded, if there is
+	// another). Message thread. Returns a line for the bar.
+	// `quiet`: the panel's button asked, so the host isn't told of every knob that moved (a host's
+	// "configure" or MIDI-map mode would take them all); it is told once the dust has settled.
+	juce::String selectRandomPreset(bool quiet = false);
+	// The sub-folder of the machine's preset folder the preset bar works in ("" = the main folder).
+	// RANDOM SELECT picks from it. Kept with the session.
+	juce::String presetSubfolder() const
+	{
+		const juce::SpinLock::ScopedLockType lock(m_presetLock);
+		return m_presetSub;
+	}
+	void setPresetSubfolder(const juce::String &sub)
+	{
+		const juce::SpinLock::ScopedLockType lock(m_presetLock);
+		m_presetSub = (sub.containsAnyOf("/\\:") || sub.contains("..")) ? juce::String() : sub.trim();
+	}
 	// The State pop-up's Reset: the loaded machine made again from the ROM folder with none of its
 	// state, as a new instance starts (its memory as a new one holds it, every control and setting
 	// at its default). Message thread. False while the instance is empty.
@@ -146,7 +163,9 @@ private:
 	std::vector<lemus::RomSpec> m_without;
 
 	mutable juce::SpinLock m_presetLock;
-	juce::String m_presetName;
+	juce::String m_presetName, m_presetSub;
+	std::atomic<bool> m_quietHost{false};
+	std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
 
 	double m_rate = 44100.0;
 	int m_block = 512;
