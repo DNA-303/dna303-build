@@ -478,6 +478,9 @@ struct Voice::Impl {
 	bool midiVelocityActive = false;
 	bool auxEnvActive = false;
 	bool auxEnvDecaying = false;
+	// ENV 2: the same kind of one-shot envelope, routed by its own menu
+	double env2 = 0.0;
+	bool env2Active = false, env2Decaying = false;
 	double vAcc = 0, c36 = 0, iAcc = 0, c13 = 3.19, iD24 = 0, vdD24 = 0, vdD27 = 0.5;
 	double sweepWiper = 3.27;
 	// VEG (§6.2)
@@ -491,6 +494,16 @@ struct Voice::Impl {
 	double iE31 = 0, iB31 = 0, q31Ve = 0.6, vdD35 = 0.5; // Q31: emitter and base currents, V_E
 	double vdD36 = 0.5; // D36's drop, the last step's (the C41 solve starts its diode there)
 	double iAbcPrev = 0, iAbcNow = 0, iAbcPeak = 0;
+	// DECLICK: the 303's VCA opens and shuts in well under a millisecond (Q31 from GATE through 2.2k), so a note
+	// starting or stopping away from the wave's zero is a click. DECLICK rounds the VCA current's edges instead:
+	// up over ~0.7 ms, down over ~1.5 ms. The VEG's own decay (hundreds of ms) is far too slow to be touched.
+	double dcIabc = 0, dcH = -1, dcUp = 1, dcDown = 1;
+	double declickVca(double i)
+	{
+		if (dcH != h) { dcH = h; dcUp = 1.0 - std::exp(-h / 0.0007); dcDown = 1.0 - std::exp(-h / 0.0015); }
+		dcIabc += (i - dcIabc) * (i > dcIabc ? dcUp : dcDown);
+		return dcIabc;
+	}
 	double iAttPrev = 0, iAttNow = 0, attLevel = 0, attPeak = 0, attNotePeak = 0;
 	bool attGate = false;
 	double vfLevel = 0, vfPeak = 0, vfNotePeak = 0; bool vfGate = false;
@@ -583,6 +596,21 @@ struct Voice::Impl {
 		}
 		hpOut.set(3.2, fs);
 		applyCalibration();
+	}
+
+	// The same circuit, carried on at another rate: the capacitors keep their volts; what was worked out for the old rate
+	// is worked out again, and the half-band filter after the VCO is refilled with the level it was at.
+	void changeRate(double internal, double host)
+	{
+		const float level = vcoBuf[1];
+		setRates(internal, host);
+		const float flat[2] = {level, level};
+		for (int i = 0; i < 64; ++i)
+			vcoDown.process(flat);
+		rampCv = -1e9;
+		std::copy(fPrev, fPrev + 4, fPrev2);
+		for (AlternateLadderState *s : {&ladder12, &ladder48, &ladder48b, &ladderBP})
+			std::copy(s->fPrev, s->fPrev + 8, s->fPrev2);
 	}
 
 	void applyCalibration()
@@ -817,6 +845,21 @@ struct Voice::Impl {
 					auxEnvActive = false;
 				}
 			}
+		}
+		// ENV 2: attack 1 ms to 1.5 s, decay 20 ms to 6 s, as the aux envelope; idle while its depth is zero
+		if (k.env2Depth != 0.0) {
+			if (auxTrigger) { env2 = 0.0; env2Active = true; env2Decaying = false; }
+			if (env2Active) {
+				if (!env2Decaying) {
+					env2 = std::min(1.0, env2 + dt / (0.001 + 1.499 * std::pow(std::clamp(k.env2Attack, 0.0, 1.0), 2.0)));
+					if (env2 >= 1.0) env2Decaying = true;
+				} else {
+					env2 *= std::exp(-dt / (0.020 + 5.980 * std::pow(std::clamp(k.env2Decay, 0.0, 1.0), 2.0)));
+					if (env2 < 1.0e-5) { env2 = 0.0; env2Active = false; }
+				}
+			}
+		} else {
+			env2 = 0.0; env2Active = false;
 		}
 
 		// --- GATE_INT (§2.4): Q37 pulls Q36's base down through R143 10k against R142 10k,
@@ -1122,6 +1165,7 @@ struct Voice::Impl {
 
 	// ------------------------------------------------------------------ VCO (runs at fsv)
 	double tuneOct = 0;
+	int ctlPos = 0; // where in the control step this host sample is (ECO: Controls::controlDiv)
 	double bendSm = 0; // the smoothed pitch bend, semitones
 
 	// SID oscillator state (main oscillator only; untouched while SID is off).
@@ -1140,13 +1184,95 @@ struct Voice::Impl {
 	// sound denser and not much louder. A high-pass (TIGHT) ahead of the curve keeps the bass out of it, and a slow DC blocker follows
 	// (the asymmetric curves make a little DC). State per voice; the caller skips the whole thing at DIST 0.
 	double drLpPre = 0, drDcPre = 0, drLpPost = 0, drDcPost = 0;
+	// FUZZ's transistor pair: hard on one side, harder and lower on the other, biased off centre by b, so a fading note sputters out.
+	static constexpr double kFuzzGain = 6.0;
+	static double fuzzClip(double x)
+	{
+		if (x < 0)
+			return std::max(x, -0.55);
+		const double x2 = x * x;
+		return x / std::sqrt(std::sqrt(1.0 + x2 * x2));
+	}
+	static double fuzzCurve(double x, double b) { return fuzzClip(x - b) - fuzzClip(-b); }
+	// OD, FUZZ and AMP have tone circuits round the clipping: their states (one set before the filter, one after, one for the break-up
+	// stage's cabinet) and one-pole steps for this rate.
+	struct PedalState { double hp = 0, lp = 0, lp2 = 0, env = 0, lowA = 0, lowB = 0, cabA = 0, cabB = 0, midA = 0, midB = 0; };
+	PedalState pedalPre, pedalPost, pedalBreak;
+	struct PedalCoefs { double h = 0, od = 0, odTone = 0, fuzzTone = 0, mLo = 0, mHi = 0, envUp = 0, envDown = 0, couple = 0, gLow = 0, gCab = 0, gMid = 0; } pc;
+	void pedalRate()
+	{
+		if (pc.h == h)
+			return;
+		pc.h = h;
+		const auto pole = [this](double hz) { return 1.0 - std::exp(-2.0 * kPi * hz * h); };
+		const auto svf = [this](double hz) { return std::tan(kPi * hz * h); };
+		pc.od = pole(600); pc.odTone = pole(4500); pc.fuzzTone = pole(7000); pc.mLo = pole(350); pc.mHi = pole(1600);
+		pc.envUp = pole(80); pc.envDown = pole(4); pc.couple = pole(60);
+		pc.gLow = svf(110); pc.gCab = svf(4300); pc.gMid = svf(2600);
+	}
+	// A two-pole state-variable step: returns the low-pass, and the band-pass in `band`.
+	static double svfStep(double x, double g, double k, double &a, double &b, double &band)
+	{
+		const double v1 = (a + g * (x - b)) / (1.0 + g * (g + k)), v2 = b + g * v1;
+		a = 2.0 * v1 - a;
+		b = 2.0 * v2 - b;
+		band = v1;
+		return v2;
+	}
+	// A guitar speaker in a closed box: a thump at 110 Hz, a bite at 2.6 kHz, and little above 5 kHz.
+	double cabinet(double x, PedalState &s) const
+	{
+		double low, mid, unused;
+		svfStep(x, pc.gLow, 0.9, s.lowA, s.lowB, low);
+		svfStep(x, pc.gMid, 0.8, s.midA, s.midB, mid);
+		return svfStep(x + 0.45 * low + 0.6 * mid, pc.gCab, 1.1, s.cabA, s.cabB, unused);
+	}
+	double pedalStage(double u, double d, int shape, PedalState &s)
+	{
+		if (shape == 4) { // OD: the mids and highs are clipped softly, the bass goes round the diodes nearly clean, and the top is rounded off
+			s.hp += (u - s.hp) * pc.od;
+			const double g = 1.6 * d * (u - s.hp), low = 0.5 * d * s.hp;
+			const double y = g / std::sqrt(1.0 + g * g) + 0.9 * low / std::sqrt(1.0 + low * low);
+			s.lp += (y - s.lp) * pc.odTone;
+			return s.lp;
+		}
+		if (shape == 5) { // FUZZ: enormous gain into lopsided transistors whose bias sinks as the note gets louder; the mids are scooped
+			const double x = kFuzzGain * d * u, a = std::min(std::abs(x), 4.0);
+			s.env += (a - s.env) * (a > s.env ? pc.envUp : pc.envDown);
+			const double y = fuzzCurve(x, 0.25 + 0.3 * s.env);
+			s.lp += (y - s.lp) * pc.mLo;
+			s.lp2 += (y - s.lp2) * pc.mHi;
+			s.hp += (y - 0.45 * (s.lp2 - s.lp) - s.hp) * pc.fuzzTone;
+			return s.hp;
+		}
+		// AMP: two valve stages with a coupling capacitor between them, into the cabinet
+		const double y1 = std::tanh(d * u + 0.2) - 0.19737532022490401;
+		s.hp += (y1 - s.hp) * pc.couple;
+		return cabinet(std::tanh(2.5 * (y1 - s.hp) - 0.25) + 0.24491866240370913, s);
+	}
 	static double driveCurve(int shape, double x)
 	{
 		switch (shape) {
 		case 1: return x / std::pow(1.0 + std::pow(std::abs(x), 3.0), 1.0 / 3.0);              // TRANSISTOR: a harder knee
 		case 2: return x >= 0 ? std::tanh(x) : 0.55 * std::tanh(x / 0.55);                       // ASYM: the two halves clip differently (even harmonics)
 		case 3: return std::sin(x);                                                              // FOLD: the wave folds back over itself
+		// The pedals and the amp (pedalStage): the curve alone, for setting their level
+		case 4: return x / std::sqrt(1.0 + x * x);
+		case 5: return fuzzCurve(kFuzzGain * x, 0.6);
+		case 6: return std::tanh(2.5 * std::tanh(x));
 		default: return std::tanh(x + 0.3) - std::tanh(0.3);                                     // TUBE: smooth, slightly lopsided
+		}
+	}
+	// The second stage, at the top of the DIST knob: the same characters, clipping harder. FOLD folds, then clips.
+	double drDcBreak = 0;
+	static double breakCurve(int shape, double x)
+	{
+		switch (shape) {
+		case 1: return std::clamp(x, -1.0, 1.0);                             // TRANSISTOR: flat tops
+		case 2: return x >= 0 ? std::tanh(x) : 0.35 * std::tanh(x / 0.35);   // ASYM: one half squashed much sooner
+		case 5: return std::clamp(x, -0.4, 1.0);                             // FUZZ: flat and lopsided
+		case 3: return std::sin(1.5707963267948966 * std::clamp(x * 0.25, -6.0, 6.0)); // FOLD: up to six folds
+		default: return std::tanh(x);
 		}
 	}
 	double driveStage(double x, double xs, double d, double norm, int shape, double tightCoef, double dcCoef, bool post)
@@ -1158,7 +1284,7 @@ struct Voice::Impl {
 			lp += (u - lp) * tightCoef;
 			u -= lp;
 		}
-		double y = driveCurve(shape, d * u) / norm;
+		double y = (shape < 4 ? driveCurve(shape, d * u) : pedalStage(u, d, shape, post ? pedalPost : pedalPre)) / norm;
 		dc += (y - dc) * dcCoef;
 		return (y - dc) * xs;
 	}
@@ -2398,16 +2524,24 @@ void Voice::setCalibration(const Calibration &c)
 	m_impl->applyCalibration();
 }
 
-void Voice::prepare(double hostRate, int maxBlockSize)
+int Voice::baseStagesFor(double hostRate)
+{
+	int stages = 0;
+	while (stages < 3 && hostRate * (1 << stages) < 176000)
+		++stages;
+	return stages;
+}
+
+void Voice::prepare(double hostRate, int maxBlockSize, int wantStages)
 {
 	m_hostRate = hostRate;
 	for (auto &st : m_impl->stats)
 		st = {};
 	m_restarts = 0;
-	int stages = 0;
-	while (stages < 3 && hostRate * (1 << stages) < 176000)
-		++stages;
-	m_baseStages = stages;
+	m_baseStages = baseStagesFor(hostRate);
+	const int stages = wantStages < 0 ? m_baseStages : std::clamp(wantStages, 0, 3);
+	m_switchTo = -1;
+	m_fadeOut = m_fadeIn = 0;
 	// One decimator per stage count, all designed now, so the quality switch can change the
 	// oversampling on the audio thread without allocating or designing filters.
 	for (int i = 0; i < 4; ++i)
@@ -2415,11 +2549,10 @@ void Voice::prepare(double hostRate, int maxBlockSize)
 	m_stages = stages;
 	m_factor = 1 << stages;
 	m_rate = hostRate * m_factor;
-	m_warm.assign(size_t(hostRate * 0.0125) + 1, 0.0f);
-	m_warm.shrink_to_fit();
 	m_work.assign(8, 0.0f);
 	m_lfoBuffer.assign(size_t(std::max(0, maxBlockSize)) * 8u, 0.0f);
 	m_lfo2Buffer.assign(size_t(std::max(0, maxBlockSize)) * 8u, 0.0f);
+	m_lfo3Buffer.assign(size_t(std::max(0, maxBlockSize)) * 8u, 0.0f);
 	m_impl->cal = m_cal;
 	m_impl->setRates(m_rate, hostRate);
 	reset();
@@ -2427,6 +2560,8 @@ void Voice::prepare(double hostRate, int maxBlockSize)
 
 void Voice::advanceLfo(int n, double bpm)
 {
+    if (m_controls.lfo3Depth > 0.0) // LFO 3 first: it may set the pace of LFO 1 or 2
+        advanceLfoOne(n, bpm, 2);
     advanceLfoOne(n, bpm, 0);
     if (m_controls.lfo2Depth > 0.0)
         advanceLfoOne(n, bpm, 1);
@@ -2435,20 +2570,25 @@ void Voice::advanceLfo(int n, double bpm)
 // which = 0: LFO 1, 1: LFO 2 (each with its own rate, wave and mode)
 void Voice::advanceLfoOne(int n, double bpm, int which)
 {
-    std::vector<float> &lfoBuffer = which ? m_lfo2Buffer : m_lfoBuffer;
-    double &lfoPhase = which ? m_lfo2Phase : m_lfoPhase;
-    float &lfoHeld = which ? m_lfo2Held : m_lfoHeld;
-    uint32_t &lfoRandom = which ? m_lfo2Random : m_lfoRandom;
+    std::vector<float> &lfoBuffer = which == 2 ? m_lfo3Buffer : which ? m_lfo2Buffer : m_lfoBuffer;
+    double &lfoPhase = which == 2 ? m_lfo3Phase : which ? m_lfo2Phase : m_lfoPhase;
+    float &lfoHeld = which == 2 ? m_lfo3Held : which ? m_lfo2Held : m_lfoHeld;
+    uint32_t &lfoRandom = which == 2 ? m_lfo3Random : which ? m_lfo2Random : m_lfoRandom;
     if (n <= 0 || lfoBuffer.empty())
         return;
 
     const Controls &k = m_controls;
-    const double rateControl = std::clamp(which ? k.lfo2Rate : k.lfoRate, 0.0, 1.0);
+    double rateIn = which == 2 ? k.lfo3Rate : which ? k.lfo2Rate : k.lfoRate;
+    if (which < 2 && k.lfo3Depth > 0.0 && k.lfo3Destination == 6 + which) // LFO 3 sets the pace: up to half the knob's range either way
+        rateIn += 0.5 * double(m_lfo3Last) * std::clamp(k.lfo3Depth, 0.0, 1.0);
+    if (which < 2 && k.env2Depth != 0.0 && k.env2Destination == 2 + which) // ENV 2 sets the pace: half the knob's range either way
+        rateIn += 0.5 * std::clamp(m_impl->env2, 0.0, 1.0) * std::clamp(k.env2Depth, -1.0, 1.0);
+    const double rateControl = std::clamp(rateIn, 0.0, 1.0);
     const double sampleRate = std::max(1.0, m_rate);
 
 
     double phaseIncrement = 0.0;
-    if ((which ? k.lfo2Mode : k.lfoMode) == 1) {
+    if ((which == 2 ? k.lfo3Mode : which ? k.lfo2Mode : k.lfoMode) == 1) {
         const int division = std::clamp(
             int(std::lround(rateControl * 15.0)), 0, 15);
         const double safeBpm = std::clamp(bpm, 1.0, 1000.0);
@@ -2511,13 +2651,24 @@ void Voice::advanceLfoOne(int n, double bpm, int which)
             return 0.0;
         }
     };
+    m_lfoFactor = m_factor;
     const int totalSamples = n * m_factor;
     const size_t sampleCount = std::min(
         size_t(totalSamples), lfoBuffer.size());
 
+    const bool heard = (which == 2 ? k.lfo3Depth : which ? k.lfo2Depth : k.lfoDepth) > 0.0;
+    const float roundK = k.declick ? float(1.0 - std::exp(-1.0 / (0.0015 * sampleRate))) : 1.0f; // (sampleRate is already the oversampled rate)
+    float &rounded = m_lfoSmooth[which];
     for (size_t i = 0; i < sampleCount; ++i) {
-        const int shape = std::clamp(which ? k.lfo2Wave : k.lfoWave, 0, 5);
-        lfoBuffer[i] = float(waveform(shape, lfoPhase, lfoHeld));
+        const int shape = std::clamp(which == 2 ? k.lfo3Wave : which ? k.lfo2Wave : k.lfoWave, 0, 5);
+        // DEPTH at zero: nothing reads the wave but the last value (NOISE still draws its random numbers)
+        if (!heard && shape != 5 && i + 1 < sampleCount)
+            ;
+        else {
+            const float raw = float(waveform(shape, lfoPhase, lfoHeld));
+            if (k.declick) { rounded += roundK * (raw - rounded); lfoBuffer[i] = rounded; } // DECLICK: no hard corners
+            else { rounded = raw; lfoBuffer[i] = raw; }
+        }
 
         lfoPhase += phaseIncrement;
         if (lfoPhase >= 1.0) {
@@ -2526,7 +2677,7 @@ void Voice::advanceLfoOne(int n, double bpm, int which)
         }
     }
     if (sampleCount > 0)
-        (which ? m_lfo2Last : m_lfoLast) = lfoBuffer[sampleCount - 1];
+        (which == 2 ? m_lfo3Last : which ? m_lfo2Last : m_lfoLast) = lfoBuffer[sampleCount - 1];
 }
 
 double Voice::latencySamples() const
@@ -2534,52 +2685,39 @@ double Voice::latencySamples() const
 	return m_decimators[m_stages].latency();
 }
 
-// Changes the oversampling (0 to 3 stages = 1x to 8x host rate). Clamped; does nothing if unchanged.
-// Restarts the circuit, so call it between notes or accept a short gap. No allocation.
-void Voice::setStages(int stages)
+// Changes the oversampling (0 to 3 stages = 1x to 8x host rate). Clamped; does nothing if unchanged. The circuit is not
+// restarted: its voltages carry over to the new rate, so a held note goes on, and the step is hidden by a fade of a few
+// milliseconds (render). `fade` false: the voice is silent, so it changes at once.
+void Voice::setStages(int stages, bool fade)
 {
 	stages = std::clamp(stages, 0, 3);
-	if (stages == m_stages)
+	if (stages == this->stages())
 		return;
+	if (stages == m_stages) { // changed back before the switch was made: carry on, coming back up from where the fade had got to
+		m_switchTo = -1;
+		m_fadeIn = std::max(0, fadeLength() - m_fadeOut);
+		m_fadeOut = 0;
+		return;
+	}
+	if (!fade) {
+		m_switchTo = -1;
+		m_fadeOut = m_fadeIn = 0;
+		switchStages(stages);
+		return;
+	}
+	if (m_switchTo < 0)
+		m_fadeOut = std::max(1, std::min(fadeLength(), fadeLength() + kSwitchSettle - m_fadeIn)); // (from where a fade-in had got to)
+	m_fadeIn = 0;
+	m_switchTo = stages;
+}
+
+void Voice::switchStages(int stages)
+{
 	m_stages = stages;
 	m_factor = 1 << stages;
 	m_rate = m_hostRate * m_factor;
-	// A held note must keep sounding when QUALITY or POLY is flipped: reset() rebuilds the circuit
-	// (and drops the gate), so remember the note's lines and start it again afterwards.
-	const CpuLines lines = m_lines;
-	const unsigned triggers = m_triggers;
-	const double vel = m_impl->auxEnvVelocity, midiVel = m_impl->midiVelocity;
-	const bool midiActive = m_impl->midiVelocityActive;
-	resetSliced(); // the settling runs over the next blocks (silent meanwhile) instead of all inside this one
-	if (lines.gate) {
-		m_lines = lines;
-		m_triggers = triggers;
-		m_impl->auxEnvVelocity = vel;
-		m_impl->midiVelocity = midiVel;
-		m_impl->midiVelocityActive = midiActive;
-		m_retrigger = true; // the envelopes start again from the note's attack
-	}
-}
-
-// The same restart as reset(), but the settling (0.6 s of the circuit run with the gate off) is done in small slices, one per block,
-// so changing SMOOTH / POLY / QUALITY never costs one huge block. The voice is silent until it is done, then the held note starts.
-void Voice::resetSliced()
-{
-	auto &v = *m_impl;
-	const Calibration cal = v.cal;
-	const double rate = m_rate, host = m_hostRate;
-	SolverStats stats[kSolverCount];
-	std::copy(v.stats, v.stats + kSolverCount, stats);
-	*m_impl = Impl();
-	m_impl->cal = cal;
-	std::copy(stats, stats + kSolverCount, m_impl->stats);
-	m_impl->setRates(rate, host);
-	for (auto &d : m_decimators)
-		d.reset();
-	m_lines = CpuLines();
-	m_retrigger = false;
-	m_needsReset = false;
-	m_warmLeft = m_warm.empty() ? 0 : 48; // 48 slices of 12.5 ms = the 0.6 s the full settling takes
+	m_decimators[m_stages].reset();
+	m_impl->changeRate(m_rate, m_hostRate);
 }
 
 void Voice::reset()
@@ -2597,12 +2735,11 @@ void Voice::reset()
 		d.reset();
 	m_lines = CpuLines();
 	m_retrigger = false;
+	m_needsReset = false;
 	// Settle the bias networks (shaper emitter, coupling caps) with the gate off.
 	std::vector<float> scratch(size_t(m_hostRate * 0.05) + 1);
-	m_inWarmup = true;
 	for (int i = 0; i < 12; ++i)
-		render(scratch.data(), int(scratch.size()));
-	m_inWarmup = false;
+		renderCore(scratch.data(), int(scratch.size()), nullptr, nullptr, 0);
 	m_needsReset = false;
 }
 
@@ -2648,24 +2785,34 @@ Voice::Probe Voice::probe() const
 
 void Voice::render(float *out, int n, float *s1, float *tp6)
 {
-	if (m_warmLeft > 0 && !m_inWarmup) { // settling, a slice per block: silent, the gate held off while it runs
-		const CpuLines keepLines = m_lines;
-		const unsigned keepTriggers = m_triggers;
-		const bool keepRetrigger = m_retrigger;
-		m_lines = CpuLines();
-		m_inWarmup = true;
-		render(m_warm.data(), int(m_warm.size()));
-		m_inWarmup = false;
-		m_lines = keepLines;
-		m_triggers = keepTriggers;
-		m_retrigger = keepRetrigger;
-		--m_warmLeft;
-		std::fill(out, out + n, 0.0f);
-		if (s1) std::fill(s1, s1 + n, 0.0f);
-		if (tp6) std::fill(tp6, tp6 + n, 0.0f);
-		return;
+	int done = 0;
+	if (m_switchTo >= 0) { // a change of oversampling: 2 ms down to silence, the change, then 2 ms up again (below)
+		const int len = fadeLength();
+		const int part = std::min(n, m_fadeOut);
+		renderCore(out, part, s1, tp6, 0);
+		for (int i = 0; i < part; ++i)
+			out[i] *= float(--m_fadeOut) / float(len);
+		if (m_fadeOut > 0)
+			return;
+		switchStages(m_switchTo);
+		m_switchTo = -1;
+		m_fadeIn = len + kSwitchSettle; // first the new down-sampling filter fills, unheard
+		done = part;
 	}
-	if (m_needsReset && !m_inWarmup) {
+	if (done >= n)
+		return;
+	renderCore(out + done, n - done, s1 ? s1 + done : nullptr, tp6 ? tp6 + done : nullptr, done);
+	if (m_fadeIn > 0) {
+		const int len = fadeLength();
+		for (int i = done; i < n && m_fadeIn > 0; ++i, --m_fadeIn)
+			out[i] *= std::clamp(float(len - m_fadeIn) / float(len), 0.0f, 1.0f);
+	}
+}
+
+// lfoFrom: how many host samples into the LFO buffers this call starts.
+void Voice::renderCore(float *out, int n, float *s1, float *tp6, int lfoFrom)
+{
+	if (m_needsReset) {
 		m_needsReset = false;
 		reset();
 	}
@@ -2690,16 +2837,38 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
 	const int waveformMode = std::clamp(k.waveformMode, 0, 2);
 	const bool square = waveformMode == 2;
 	const bool sidOn = k.sid;
-	const double sidPw = std::clamp(k.sidPulseWidth, 0.0, 1.0);
+	// LFO 3 > VCO: the wave's shape moves (the SID pulse width here, the user-wave position below), smoothed where it is used
+	const double lfo3Shape = k.lfo3Depth > 0.0 && k.lfo3Destination == 4 ? 0.45 * double(m_lfo3Last) * std::clamp(k.lfo3Depth, 0.0, 1.0) : 0.0;
+	// ENV 2 > VCO: the same shape moves, swept by the envelope
+	const double env2Shape = k.env2Depth != 0.0 && k.env2Destination == 5 ? 0.45 * std::clamp(v.env2, 0.0, 1.0) * std::clamp(k.env2Depth, -1.0, 1.0) : 0.0;
+	const double sidPw = std::clamp(k.sidPulseWidth + lfo3Shape + env2Shape, 0.0, 1.0);
 	const double slideTau = 22e-3 * (1.0 + 5.0 * std::clamp(k.slideTime, 0.0, 1.0));
 	const double slideStep = 1 - std::exp(-v.hv / slideTau);
 	// Values that depend only on the controls: worked out once per call, not at every internal sample.
 	const double overdriveResistance = 222.2e3; // the stock R62; DIST is a saturator now, not a lower input resistance
 	const double distAmount = std::clamp(k.overdrive, 0.0, 1.0);
+	const double distBreak = std::clamp(k.overdrive - 1.0, 0.0, 1.0); // the top of the knob: the sound breaks up
 	const bool distOn = distAmount > 0.0;
-	const int distShape = std::clamp(k.driveShape, 0, 3);
+	const int distShape = std::clamp(k.driveShape, 0, 6);
+	if (distOn && distShape >= 4)
+		v.pedalRate();
 	const bool distPost = k.drivePost;
-	const double distDrive = distShape == 3 ? 1.0 + 5.0 * std::pow(distAmount, 1.2) : 1.0 + 24.0 * std::pow(distAmount, 1.6);
+	// Past 1 the drive goes on up, 32 dB more at the top (FOLD: five times the folds), and a second, lopsided stage after the
+	// filter breaks up what the filter would have smoothed again: it fades in over the first part of that travel.
+	const double distDrive = (distShape == 3 ? 1.0 + 5.0 * std::pow(distAmount, 1.2) : 1.0 + 24.0 * std::pow(distAmount, 1.6)) *
+	                         (distBreak > 0.0 ? std::pow(distShape == 3 ? 5.0 : 40.0, distBreak) : 1.0);
+	const double brkDrive = distBreak > 0.0 ? 1.5 * std::pow((distShape == 3 ? 30.0 : 60.0) / 1.5, distBreak) : 1.0, brkBias = 0.45 * distBreak, brkMix = std::min(1.0, distBreak / 0.25) * (distShape == 4 ? 0.5 : 1.0); // (OD stays an overdrive: half of it)
+	double brkNorm = 1.0;
+	if (distBreak > 0.0) { // as distNorm: a filter output of reference size keeps its RMS level
+		double acc = 0.0, mean = 0.0;
+		constexpr int kN = 64;
+		for (int i = 0; i < kN; ++i) {
+			const double c = Voice::Impl::breakCurve(distShape, brkDrive * std::sin(6.283185307179586 * (i + 0.5) / kN) + brkBias);
+			acc += c * c / kN;
+			mean += c / kN;
+		}
+		brkNorm = std::sqrt(std::max(1e-9, acc - mean * mean)) / 0.7071067811865476;
+	}
 	// Level: the stage is normalised so a signal of reference size (kDistRef, in stage units) keeps the same RMS level at every
 	// drive: turning DIST up changes the tone and not the loudness, and the first notch of the knob no longer jumps. (Dividing by
 	// the curve's full-scale value, as before, made quiet signals jump 10 to 20 dB louder.) kDistMatchDb then trims each filter
@@ -2707,6 +2876,7 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
 	static const double kDistMatchDb[4] = {0.0, 0.8, 0.0, 0.0};
 	const double distMatch = std::pow(10.0, kDistMatchDb[std::clamp(k.filterMode, 0, 3)] * std::min(1.0, distAmount / 0.3) / 20.0);
 	double distNorm = 1.0;
+	static const double kShapeLevel[7] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}; // OD, FUZZ and AMP: as loud as TUBE
 	if (distOn) {
 		constexpr double kDistRef = 0.5;
 		constexpr int kN = 64;
@@ -2715,7 +2885,7 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
 			const double c = Voice::Impl::driveCurve(distShape, distDrive * kDistRef * std::sin(6.283185307179586 * (i + 0.5) / kN));
 			acc += c * c;
 		}
-		distNorm = std::max(1e-3, std::sqrt(acc / kN) / (kDistRef * 0.7071067811865476)) * distMatch;
+		distNorm = std::max(1e-3, std::sqrt(acc / kN) / (kDistRef * 0.7071067811865476)) * distMatch * kShapeLevel[distShape];
 	}
 	const double distTight = distOn && k.driveTight > 0.0 ? 1.0 - std::exp(-6.283185307 * 15.0 * std::pow(40.0, std::clamp(k.driveTight, 0.0, 1.0)) * v.h) : 0.0;
 	const double distDc = distOn ? 1.0 - std::exp(-6.283185307 * 8.0 * v.h) : 0.0;
@@ -2723,6 +2893,7 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
 	const double fineCents = (std::clamp(k.subFineTune, 0.0, 1.0) - 0.5) * 200.0;
 	const double fineRatio = std::exp2(fineCents / 1200.0);
 	const double subLevelNow = std::clamp(k.subLevel, 0.0, 1.0);
+	const int controlDiv = std::clamp(k.controlDiv, 1, 8);
 	const bool subHeard = k.subSync || subLevelNow > 0.0; // SUB LEVEL 0 adds exactly nothing: skip the SUB's waveform
 	for (int s = 0; s < n; ++s) {
 		if (k.pitchBend != 0.0 || v.bendSm != 0.0) { // pitch wheel / MPE; exactly nothing while it is at rest
@@ -2731,16 +2902,32 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
 				v.bendSm = 0.0;
 			v.tuneOct = tuneBase + v.bendSm / 12.0;
 		}
-		v.controlStep(k, m_lines, m_retrigger);
-		m_retrigger = false;
+		// ECO: the envelope circuit is worked out every controlDiv host samples instead of every one (its output is
+		// glided between, as it always was across one sample). 1 is the exact path.
+		if (v.ctlPos >= controlDiv)
+			v.ctlPos = 0;
+		if (v.ctlPos == 0) {
+			const double hcOne = v.hc;
+			v.hc = hcOne * controlDiv;
+			v.controlStep(k, m_lines, m_retrigger);
+			v.hc = hcOne;
+			m_retrigger = false;
+		}
+		const int ctlAt = v.ctlPos++ * m_factor, ctlSpan = controlDiv * m_factor;
 		const double lfoDepth = std::clamp(k.lfoDepth, 0.0, 1.0);
 		const int lfoDestination = std::clamp(k.lfoDestination, 0, 3);
 		const double lfo2Depth = std::clamp(k.lfo2Depth, 0.0, 1.0);
 		const int lfo2Destination = std::clamp(k.lfo2Destination, 0, 3);
+		const double lfo3Depth = std::clamp(k.lfo3Depth, 0.0, 1.0);
+		const int lfo3Dest = std::clamp(k.lfo3Destination, 0, 7);
+		// LFO 3's targets in the LFOs' own numbering (1 VCO pitch, 2 VCA, 3 SUB); FM is handled where the FM is made
+		const int lfo3AsDest = lfo3Dest == 0 ? 1 : lfo3Dest == 3 ? 2 : lfo3Dest == 5 ? 3 : -1;
+		const bool env2On = k.env2Depth != 0.0;
+		const double env2Amount = env2On ? std::clamp(v.env2, 0.0, 1.0) * std::clamp(k.env2Depth, -1.0, 1.0) : 0.0; // ENV 2, signed by its depth
 		const double lnPrev = v.lnIfPrev, lnNow = v.lnIfNow;
 		for (int j = 0; j < m_factor; ++j) {
             const size_t lfoIndex =
-                size_t(s) * size_t(m_factor) + size_t(j);
+                size_t(s + lfoFrom) * size_t(m_lfoFactor) + size_t(j * m_lfoFactor / m_factor);
             const bool lfoActive =
                 lfoDepth > 0.0 && lfoIndex < m_lfoBuffer.size();
             const double lfoAmount = lfoActive
@@ -2749,13 +2936,16 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
                 lfo2Depth > 0.0 && lfoIndex < m_lfo2Buffer.size();
             const double lfo2Amount = lfo2Active
                 ? double(m_lfo2Buffer[lfoIndex]) * lfo2Depth : 0.0;
-            // Each LFO feeds its own destination; two on the same one add.
+            const bool lfo3Active = lfo3Depth > 0.0 && lfoIndex < m_lfo3Buffer.size();
+            const double lfo3Amount = lfo3Active ? double(m_lfo3Buffer[lfoIndex]) * lfo3Depth : 0.0;
+            // Each LFO feeds its own destination; two or three on the same one add.
             auto toDest = [&](int d) {
                 return (lfoActive && lfoDestination == d ? lfoAmount : 0.0) +
-                       (lfo2Active && lfo2Destination == d ? lfo2Amount : 0.0);
+                       (lfo2Active && lfo2Destination == d ? lfo2Amount : 0.0) +
+                       (lfo3Active && lfo3AsDest == d ? lfo3Amount : 0.0);
             };
             const double lfoVcoAmount = toDest(1);
-            const bool lfoToVco = (lfoActive && lfoDestination == 1) || (lfo2Active && lfo2Destination == 1);
+            const bool lfoToVco = (lfoActive && lfoDestination == 1) || (lfo2Active && lfo2Destination == 1) || (lfo3Active && lfo3AsDest == 1);
             // (exp of zero is exactly one: with the LFOs off nothing needs working out)
             const double lfoSubAmount = toDest(3), lfoFilterAmount = toDest(0), lfoVcaAmount = toDest(2);
             const double lfoVcoRatio = lfoVcoAmount == 0.0 ? 1.0 : std::exp2(lfoVcoAmount);
@@ -2763,16 +2953,17 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
             const double lfoFilterGain = lfoFilterAmount == 0.0 ? 1.0 : std::exp(lfoFilterAmount * std::log(4.0));
             const double lfoVcaGain = lfoVcaAmount == 0.0 ? 1.0 : std::exp(lfoVcaAmount * std::log(4.0));
 
-			const double frac = double(j + 1) / m_factor;
+			const double frac = double(ctlAt + j + 1) / ctlSpan;
 			const double baseIF = std::exp(lnPrev + (lnNow - lnPrev) * frac);
 			const double iAbcBase = v.iAbcPrev + (v.iAbcNow - v.iAbcPrev) * frac;
 			const double iAbcShaped = (k.vcaRelease <= 0.0)
 				? iAbcBase
 				: std::max(iAbcBase, v.vcaReleasePrev +
 					(v.vcaReleaseCurrent - v.vcaReleasePrev) * frac);
-			const double iAbc = (k.vcaAttack > 0.0 && k.vcaAttackDest != 1)
+			const double iAbcRaw = (k.vcaAttack > 0.0 && k.vcaAttackDest != 1)
 				? v.iAttPrev + (v.iAttNow - v.iAttPrev) * frac // VCA ATTACK: the pad envelope
 				: k.drone ? std::max(iAbcShaped, v.iAbcPeak) : iAbcShaped; // DRONE: the VCA never closes
+			const double iAbc = k.declick ? v.declickVca(iAbcRaw) : (v.dcIabc = iAbcRaw); // DECLICK: the VCA's edges rounded
 			// VCO at twice the internal rate, halved by a half-band filter.
 			const bool userWaveOn = k.userWave && k.userTable != nullptr && k.userTable->valid();
 			const int uniVoices = std::clamp(k.unisonVoices, 1, 7);
@@ -2805,7 +2996,10 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
                 if (sidOn && waveformMode != 1)
                     mainOsc = v.sidStep(square, sidPw);
                 // USER WAVE: a layer on top of whichever wave is chosen (SAW, SUB or SQR). The saw's own ramp phase drives the table, so pitch, slide, LFO, pitch envelope and sync all work as for the saw
-                mainOsc += v.userLayer(userWaveOn ? k.userTable : nullptr, k.userPosLfo == 0 ? k.userPos : std::clamp(k.userPos + (k.userPosLfo == 1 ? lfoAmount : lfo2Amount), 0.0, 1.0), std::clamp(k.userLevel, 0.0, 1.0));
+                const double userPosNow = std::clamp((k.userPosLfo == 0 ? k.userPos : k.userPos + (k.userPosLfo == 1 ? lfoAmount : lfo2Amount)) + (lfo3Dest == 4 ? 0.45 * lfo3Amount : 0.0) + env2Shape, 0.0, 1.0);
+                if (userWaveOn)
+                    m_userPosShown = float(userPosNow); // for the table display: where the LFOs have moved it
+                mainOsc += v.userLayer(userWaveOn ? k.userTable : nullptr, userPosNow, std::clamp(k.userLevel, 0.0, 1.0));
                 // UNISON: copies of the main waveform, detuned and mixed in; scaled so the stack's loudness stays about level
                 if (uniOn) {
                     constexpr double centre = 0.5 * (10.85 + 5.6), jump = 10.85 - 5.6;
@@ -2895,7 +3089,9 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
           // Audio-rate oscillator-to-filter FM; zero leaves the original cutoff unchanged.
           constexpr double fmCentre = (10.85 + 5.6) * 0.5;
           constexpr double fmRange = (10.85 - 5.6) * 0.5;
-            const double fmTerm = k.filterFm != 0.0 ? k.filterFm * fmMorphWave(v.fmPhase, k.fmWaveMorph) : 0.0;
+            const double env2Fm = env2On && k.env2Destination == 4 ? 0.6 * env2Amount : 0.0; // ENV 2 > FM
+            const double fmAmt = (lfo3Active && lfo3Dest == 1) || env2Fm != 0.0 ? std::clamp(k.filterFm + (lfo3Active && lfo3Dest == 1 ? 0.6 * lfo3Amount : 0.0) + env2Fm, 0.0, 1.0) : k.filterFm; // LFO 3 > FM
+            const double fmTerm = fmAmt != 0.0 ? fmAmt * fmMorphWave(v.fmPhase, k.fmWaveMorph) : 0.0;
             const double velocityControl = std::clamp(k.auxVelocity, 0.0, 1.0);
             const double velocityScale = (1.0 - velocityControl) +
                 velocityControl * std::clamp(v.auxEnvVelocity, 0.0, 1.0);
@@ -2917,7 +3113,8 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
                 ? std::exp(velocityDepth * midiVelocity * std::log(4.0))
                 : 1.0;
 
-            const double filterModulation = fmTerm + auxFilterDepth * auxEnvelope * std::log(4.0);
+            const double filterModulation = fmTerm + auxFilterDepth * auxEnvelope * std::log(4.0) +
+                (env2On && k.env2Destination == 1 ? env2Amount * std::log(8.0) : 0.0); // ENV 2 > VCF: up to three octaves either way
             const double iF = baseIF * (filterModulation == 0.0 ? 1.0 : std::exp(filterModulation)) *
                 lfoFilterGain * velocityFilterGain;
 			// Input network: R62 220k, C17 1 uF, R70 2.2k to the bias node.
@@ -2936,8 +3133,19 @@ void Voice::render(float *out, int n, float *s1, float *tp6)
             const double vcf = v.vcfStep(xIn, iF, mutateResonance, k.accentSweepMode,v.accent, k.extendedResonance, k.feedback, k.filterSlope, k.filterMode, k.filterType);
 			if (distOn && distPost) // DIST after the filter, before the VCA (peak about 2.5 V)
 				v.vcfOut = v.driveStage(v.vcfOut, 2.0, distDrive, distNorm, distShape, distTight, distDc, true);
+			if (distBreak > 0.0) {
+				constexpr double kBrkRef = 1.0; // the filter output's reference peak (V)
+				double y = Voice::Impl::breakCurve(distShape, brkDrive * v.vcfOut / kBrkRef + brkBias) / brkNorm * kBrkRef;
+				if (distShape == 6)
+					y = v.cabinet(y, v.pedalBreak);
+				v.drDcBreak += (y - v.drDcBreak) * distDc;
+				v.vcfOut += brkMix * (y - v.drDcBreak - v.vcfOut);
+			} else {
+				v.drDcBreak = 0.0;
+			}
 			const double auxVcaDepth = std::clamp(k.auxVca, -1.0, 1.0);
-			const double auxVcaAmount = auxVcaDepth * auxEnvelope * std::log(4.0);
+			const double auxVcaAmount = auxVcaDepth * auxEnvelope * std::log(4.0) +
+				(env2On && k.env2Destination == 0 ? env2Amount * std::log(4.0) : 0.0); // ENV 2 > VCA
 			const double auxVcaGain = auxVcaAmount == 0.0 ? 1.0 : std::exp(auxVcaAmount);
             const double velocityVcaGain = velocityToVca
                 ? (1.0 - velocityDepth + velocityDepth * midiVelocity)

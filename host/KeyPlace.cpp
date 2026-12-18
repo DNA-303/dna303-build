@@ -5,6 +5,7 @@
 // in the X server's current layout, as macOS does; xkbcommon, its X11 part and xcb are loaded when
 // first needed, so a computer without them still loads the plugin and keeps the typed character.
 // No JUCE here: Carbon's and Windows' names clash with it.
+#include <initializer_list>
 #include "KeyPlace.h"
 
 #if defined(__APPLE__)

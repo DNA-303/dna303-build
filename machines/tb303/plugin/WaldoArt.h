@@ -10,7 +10,7 @@
 namespace waldo {
 
 inline juce::Colour paper() { return juce::Colour(0xff17234f); } // the night sky behind the crowd
-inline juce::Colour indigo() { return juce::Colour(0xff5b616d); }   // the plate: a cool grey under the night
+inline juce::Colour indigo() { return juce::Colour(0xff1b2550); }   // the plate: a dark night blue
 inline juce::Colour electric() { return juce::Colour(0xff3f86ff); } // its frame, keys and buttons
 inline juce::Colour ink() { return juce::Colour(0xff1b1a2e); }
 inline juce::Colour yellow() { return juce::Colour(0xffffd400); }
@@ -225,16 +225,16 @@ inline void crowd(juce::Graphics &g, juce::Rectangle<float> r, float wx, float w
 	g.setColour(juce::Colour(0xfffff3c0)); g.fillEllipse(r.getRight() - 40.0f, r.getY() + 4.0f, 7.0f, 7.0f); // the moon
 	g.setColour(juce::Colour(0xff17234f)); g.fillEllipse(r.getRight() - 38.0f, r.getY() + 3.2f, 6.2f, 6.2f);
 	int n = 0;
-	for (float y = r.getY() + 5.0f; y < r.getBottom() + 7.0f; y += 4.8f) {
-		for (float x = r.getX() - 3.0f; x < r.getRight() + 3.0f; x += 8.2f) {
+	for (float y = r.getY() + 5.0f; y < r.getBottom() + 7.0f; y += 4.0f) { // a packed rave: a tighter grid, fewer gaps
+		for (float x = r.getX() - 3.0f; x < r.getRight() + 3.0f; x += 6.4f) {
 			const float px = x + (rnd() - 0.5f) * 4.2f, py = y + (rnd() - 0.5f) * 1.2f;
 			const int style = int(rnd() * 97.0f);
-			if (rnd() < 0.5f) continue; // gaps, so the page breathes
+			if (rnd() < 0.3f) continue; // some gaps, so the page still breathes
 			if (rnd() < 0.7f) groundItem(g, px + (rnd() - 0.5f) * 5.0f, py + 0.3f, int(rnd() * 20.0f), 1.3f, juce::Colour(neon[int(rnd() * 5.9f)]));
 			const bool decoy = (n % 29) == 11;
 			const float sc = s * (0.9f + 0.25f * rnd());
 			person(g, px, py, sc, style, decoy || rnd() < 0.2f, decoy ? red() : shirt(int(rnd() * 11.9f)));
-			if (rnd() < 0.3f) { // raving: a glow stick in each hand
+			if (rnd() < 0.55f) { // raving: a glow stick in each hand
 				const juce::Colour a(neon[int(rnd() * 5.9f)]), b(neon[int(rnd() * 5.9f)]);
 				glowStick(g, px - 2.0f * sc, py - 4.8f * sc, 2.4f * sc, -0.35f, a);
 				glowStick(g, px + 2.0f * sc, py - 4.8f * sc, 2.4f * sc, 0.35f, b);

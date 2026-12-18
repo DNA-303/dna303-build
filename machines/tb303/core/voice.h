@@ -34,8 +34,8 @@ struct Controls {
     double fmWaveMorph = 0.0; // 0 = sine, 1/3 = saw, 2/3 = square, 1 = pulse
         double keyTrack = 0.0; // Filter keyboard tracking; 0 = off, 1 = full octave tracking
     double pitchEnv = 0.0; // Oscillator pitch follows the main (decay) envelope: bipolar, +-2 octaves at full; 0 = off
-    double overdrive = 0.0; // DIST: how hard the signal is driven into the saturator, 0 = off (the stage is skipped, bit-identical to no stage)
-    int driveShape = 0;     // the saturation curve: 0 TUBE, 1 TRANSISTOR, 2 ASYM, 3 FOLD
+    double overdrive = 0.0; // DIST: how hard the signal is driven into the saturator, 0 = off (the stage is skipped, bit-identical to no stage), up to 1 drive, 1 to 2 it breaks up
+    int driveShape = 0;     // the saturation curve: 0 TUBE, 1 TRANSISTOR, 2 ASYM, 3 FOLD, 4 OD, 5 FUZZ, 6 AMP
     bool envInvert = false; // ENV INVERT: the filter envelope closes the filter from where the knobs set it, instead of opening it
     bool drivePost = false; // the saturator sits after the filter (false: before it, on the filter's input)
     double driveTight = 0.0; // a high-pass ahead of the saturator that keeps the bass clear: 0 off, 1 about 600 Hz
@@ -73,6 +73,16 @@ bool square = false;
     int lfo2Destination = 1;    // 0 = VCF, 1 = VCO, 2 = VCA, 3 = SUB
     int lfo2Wave = 0;           // as lfoWave
     int lfo2Mode = 0;           // 0 = Free, 1 = Sync
+    // LFO 3 (the aux LFO): its own rate, wave, mode and depth; one destination: 0 PITCH (main oscillator), 1 FM (amount), 2 ENV LOOP
+    // (each cycle starts the envelopes again; the processor does that), 3 VCA, 4 VCO (wave shape: SID pulse width, user-wave position),
+    // 5 SUB (pitch), 6 LFO 1 RATE, 7 LFO 2 RATE
+    bool declick = false; // DECLICK (a patch setting): the VCA opens over ~0.7 ms and shuts over ~1.5 ms instead of at once, and the LFOs' hard corners are rounded over ~1.5 ms
+    double lfo3Rate = 0.25, lfo3Depth = 0.0;
+    int lfo3Wave = 0, lfo3Mode = 0, lfo3Destination = 0;
+    // ENV 2: a second one-shot envelope with its own route. Depth 0 turns it off (nothing is worked out).
+    // Destination: 0 VCA, 1 VCF, 2 LFO 1 RATE, 3 LFO 2 RATE, 4 FM, 5 VCO (the wave's shape)
+    double env2Attack = 0.05, env2Decay = 0.4, env2Depth = 0.0;
+    int env2Destination = 1;
 
     int sweepSpeed = 1; // 0 = Fast, 1 = Normal, 2 = Slow
     int accentSweepMode = 2; // 0 = Off/High Resonance, 1 = Sweep/High Resonance, 2 = Sweep/Normal Resonance
@@ -80,6 +90,7 @@ bool square = false;
 int filterMode = 0; // 0 = Lowpass, 1 = Bandpass, 2 = SEM BP, 3 = High-pass (12 dB/oct)
 int vcaAttackDest = 0; // 0 = VCA, 1 = filter, 2 = both
 double vcfAttack = 0.0; // VCF ATTACK in seconds; 0 = the 303's own filter envelope
+int controlDiv = 1; // ECO: the envelope circuit runs once every this many host samples (1: every one, exact)
 bool lite = false; // POLY: leave out work whose result is not heard (see render)
 double vcaAttack = 0.0; // VCA ATTACK in seconds; 0 = the 303's own envelope
 bool drone = false; // DRONE: the VCA is held open for ever
@@ -216,13 +227,24 @@ class Voice {
 public:
 	Voice();
 	~Voice();
-	void prepare(double hostRate, int maxBlockSize);
+	// wantStages: the oversampling to start at (-1: the NORMAL quality's for this host rate).
+	void prepare(double hostRate, int maxBlockSize, int wantStages = -1);
+	static int baseStagesFor(double hostRate);
 	void advanceLfo(int n, double bpm);
 	void advanceLfoOne(int n, double bpm, int which);
 	void reset();
-	bool warming() const { return m_warmLeft > 0; }
-	double lfoPhase(int which) const { return which ? m_lfo2Phase : m_lfoPhase; }
-	float lfoOut(int which) const { return which ? m_lfo2Last : m_lfoLast; } // the LFO's value at the end of the last block (-1..1)
+	bool switching() const { return m_switchTo >= 0 || m_fadeIn > 0; } // in the few ms of a change of oversampling
+	// SYNC: the LFOs of another voice, at the point they are now (POLY: every voice's LFO keeps the same time).
+	void followLfo(const Voice &o, int which)
+	{
+		if (which == 2) { m_lfo3Phase = o.m_lfo3Phase; m_lfo3Held = o.m_lfo3Held; m_lfo3Random = o.m_lfo3Random; return; }
+		(which ? m_lfo2Phase : m_lfoPhase) = which ? o.m_lfo2Phase : o.m_lfoPhase;
+		(which ? m_lfo2Held : m_lfoHeld) = which ? o.m_lfo2Held : o.m_lfoHeld;
+		(which ? m_lfo2Random : m_lfoRandom) = which ? o.m_lfo2Random : o.m_lfoRandom;
+	}
+	double lfoPhase(int which) const { return which == 2 ? m_lfo3Phase : which ? m_lfo2Phase : m_lfoPhase; }
+	float userPosShown() const { return m_userPosShown; } // the table position actually playing, LFOs included (-1 before any)
+	float lfoOut(int which) const { return which == 2 ? m_lfo3Last : which ? m_lfo2Last : m_lfoLast; } // the LFO's value at the end of the last block (-1..1)
 	void retrigger() { m_retrigger = true; } // ENV LOOP: the envelopes start again from their attack, the note goes on
 	void setControls(const Controls &c) { m_controls = c; }
 	const Controls &controls() const { return m_controls; }
@@ -240,10 +262,10 @@ public:
 	void render(float *out, int n, float *s1 = nullptr, float *tp6 = nullptr);
 
 	double internalRate() const { return m_rate; }
-	int stages() const { return m_stages; }
+	int stages() const { return m_switchTo >= 0 ? m_switchTo : m_stages; }
 	// The stage count prepare() picked for this host rate (the NORMAL quality).
 	int baseStages() const { return m_baseStages; }
-	void setStages(int stages);
+	void setStages(int stages, bool fade = true);
 	double latencySamples() const;
 
 	// Probes for the editor and tests, updated each render.
@@ -265,17 +287,27 @@ private:
 	CpuLines m_lines;
 	unsigned m_triggers = 0;
 	bool m_retrigger = false;
-	bool m_needsReset = false, m_inWarmup = false;
-	int m_warmLeft = 0;           // slices of the circuit's settling still to run (after a change of oversampling)
-	std::vector<float> m_warm;    // the slice's scratch, sized in prepare() so nothing is allocated on the audio thread
-	void resetSliced();           // like reset(), but the settling is spread over the next blocks
+	bool m_needsReset = false;
+	// A change of oversampling under way: the new stage count (-1: none) and the fades, in host samples.
+	static constexpr int kSwitchSettle = 64;
+	int m_switchTo = -1, m_fadeOut = 0, m_fadeIn = 0;
+	int fadeLength() const { return int(m_hostRate * 0.002) + 1; }
+	void switchStages(int stages);
+	void renderCore(float *out, int n, float *s1, float *tp6, int lfoFrom);
+	int m_lfoFactor = 4; // the oversampling the LFO buffers were filled at
 	long m_restarts = 0;
 	double m_hostRate = 44100, m_rate = 176400;
 	int m_factor = 4;
 	int m_stages = 2, m_baseStages = 2;
 	Decimator m_decimators[4];
 	std::vector<float> m_work;
-	float m_lfoLast = 0.0f, m_lfo2Last = 0.0f;
+	float m_lfoLast = 0.0f, m_lfo2Last = 0.0f, m_lfo3Last = 0.0f;
+	float m_userPosShown = -1.0f; // read by the editor (a stale float is harmless)
+	float m_lfoSmooth[3] = {0.0f, 0.0f, 0.0f}; // DECLICK: each LFO's rounded value
+	std::vector<float> m_lfo3Buffer;
+	double m_lfo3Phase = 0.5;
+	float m_lfo3Held = 0.0f;
+	uint32_t m_lfo3Random = 0x6C078965u;
 	std::vector<float> m_lfoBuffer;
 	double m_lfoPhase = 0.0;
 	float m_lfoHeld = 0.0f;

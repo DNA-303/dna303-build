@@ -90,7 +90,7 @@ private:
 		tb303::Machine::Led led;
 	};
 	// TrimRow and TrimSlider: index 0-5 a trimmer's control, kPart the part's (PARTS, under them).
-    enum class HitKind { None, PatchRandom, BarPatch, BarSelect, BarMidi, VoiceCount, TimeDiv, DriveSwitch, BarUnison, BarSmooth, Random, RandomWild, RandomSafe, ControlText, Knob, Switch, Key, Waveform, VelocityDestination, FilterMode, FilterSlope, SubOctave, SubSync, Quality, Drone, Sid, UserWave, FilterType, Voices, AttackDest, SweepSpeed, AccentSweepMode, ResonanceRange, LfoDestination, Lfo2Destination, Lfo2Wave, Lfo2Mode, LfoWave, LfoMode, Trimmer, TrimRow, TrimSlider, BarSync, BarService, BarMods, BarHelp };
+    enum class HitKind { None, PatchRandom, BarPatch, BarSelect, BarMidi, BarDeclick, VoiceCount, TimeDiv, DriveSwitch, BarUnison, BarSmooth, Random, RandomWild, RandomSafe, ControlText, Knob, Switch, Key, Waveform, VelocityDestination, FilterMode, FilterSlope, SubOctave, SubSync, Quality, Drone, Sid, UserWave, FilterType, Voices, AttackDest, SweepSpeed, AccentSweepMode, ResonanceRange, LfoDestination, Lfo2Destination, Lfo2Wave, Lfo2Mode, LfoWave, LfoMode, Trimmer, TrimRow, TrimSlider, BarSync, BarService, BarMods, BarHelp };
 	// The bar's items, left to right.
 	enum class BarItem { Sync, Service, Mods, Help };
 	juce::Rectangle<float> barRect(BarItem) const;
@@ -139,6 +139,8 @@ private:
     void drawDriveSwitch(juce::Graphics &, bool post);
     int filterModePosition() const;
     void drawPatternGlow(juce::Graphics &);
+    void drawMeter(juce::Graphics &); // the thin stereo level meter between the badge and the panel's left edge
+    float m_meterShown[2] {0.0f, 0.0f};
     void drawAttackDestSwitch(juce::Graphics &, int position);
     void drawQualityTip(juce::Graphics &);
 	void drawBar(juce::Graphics &);
@@ -146,6 +148,7 @@ private:
 	int scopeBarX() const;
 	juce::Rectangle<int> smoothPillRect() const; // the blue SMOOTH pill, right of MODS (where the status text starts)
 	juce::Rectangle<int> unisonPillRect() const; // the orange UNISON pill, left of EXPORT MIDI
+	juce::Rectangle<int> declickPillRect() const; // DECLICK (a patch setting), between REVERB and RANDOM SELECT
 	juce::Rectangle<int> midiPillRect() const;  // EXPORT MIDI, left of RANDOM SELECT
 	juce::Rectangle<int> selectPillRect() const; // the red RANDOM SELECT pill, left of RANDOM PATCH
 	std::unique_ptr<juce::FileChooser> m_midiChooser;
@@ -174,6 +177,8 @@ public:
 	juce::String scopeReading() const { return m_scopeReading; }
 private:
 	void renderServiceStatic(juce::Graphics &);
+	bool m_plexiRender = false; // the board is being drawn for PLEXI (no pot housings)
+	void drawPlexiBoard(juce::Graphics &g, juce::Rectangle<float> faceMm); // PLEXI: the real board (as SERVICE draws it) under the top half
 	void paintService(juce::Graphics &);
 	Hit hitTestService(juce::Point<float> p) const;
 	juce::Point<float> servicePos(int element) const;    // a knob's pot, a switch, an LED

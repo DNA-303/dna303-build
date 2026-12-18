@@ -31,13 +31,19 @@ inline constexpr SkinDef kSkins[] = {
     {"MIDNIGHT", 0xff0c1426, 0xffdde7f6, 0xfff2b441, 0xffb9c4d9},  // deep blue, icy print, amber, pale steel plate
     {"BONE", 0xff0a0807, 0xffe9dfc8, 0xffff6a2b, 0xffd9ceb4},      // near-black, cream print, vermilion, bone plate
     {"COBALT", 0xff070d1c, 0xffe6eefc, 0xff4a90ff, 0xffadbbd1},    // blue-black, cool white print, cobalt, blue-grey plate
-    {"ACID", 0xff000000, 0xffe4f2e0, 0xff7dff2e, 0xff3d3f3d},      // pure black top, pale green-white print, neon green, grey plate round a white keybed
-    {"COTTON CANDY", 0xffd2a2b4, 0xff24222a, 0xff9e1226, 0xfff5edf2, false, 0xff1f1c22}, // dusty rose panel, near-black print, bow red accent, baby-blue gel plate, black bands
+    {"ACID", 0xff000000, 0xffe4f2e0, 0xff7dff2e, 0xff2f3033},      // pure black top, pale green-white print, neon green, grey plate round a white keybed
+    {"COTTON CANDY", 0xffd2a2b4, 0xff24222a, 0xff9e1226, 0xff6f9ccb, false, 0xff1f1c22}, // dusty rose panel, near-black print, bow red accent, baby-blue gel plate, black bands
     {"NIHON", 0xff0b0908, 0xfff4ede0, 0xfff0482a, 0xffe6dcc6, true}, // sumi-ink black, washi-white print, vermilion accents, washi plate; Japanese lettering
-    {"WHERE'S WALDO?", 0xff16224f, 0xffeaf1ff, 0xffffb02e, 0xff5b616d, false, 0xff0d1330}, // a blue night, pale print, lamp-amber accents, a grey plate
+    {"WHERE'S WALDO?", 0xff16224f, 0xffeaf1ff, 0xffffb02e, 0xff1b2550, false, 0xff0d1330}, // a blue night, pale print, lamp-amber accents, a grey plate
     {"FAUXNET", 0xffd9dadc, 0xff26344a, 0xffc4492a, 0xfffcfbf6, false, 0xff26344a}, // light grey bar, deep slate print, terracotta-red accent, terracotta plate (blue's opposite)
     {"DNA REAL", 0xff000000, 0xffffffff, 0xffff8c1a, 0xffa3a4a7}, // DNA BLACK with photographic knobs, LEDs and switch caps, a grained silver plate (RealArt.h)
     {"MC-202", 0xff757779, 0xffffffff, 0xff8fc1ea, 0xffc4c8ca, false, 0xff3f4144}, // a mid-grey micro-composer: grey face and plate, white print, amber slider stripes, dark heading bands, pale-blue buttons
+    {"MONO 79", 0xff1b1715, 0xfff3ead6, 0xffd9a233, 0xffe9e1cd}, // an invented late-seventies mono synth: warm black-brown, cream print and rules, mustard, silver knobs, ivory plate
+    {"POLY 82", 0xff0c0c0d, 0xfff6f1e7, 0xffff7a59, 0xffd5dad9, false, 0xffefebe2}, // an invented early-eighties poly: black face, white number boxes, coral legends, pale grey-green plate
+    {"SILVERBOX", 0xff232b3a, 0xffeceae4, 0xffd2512a, 0xffeeebe4, false, 0xff232b3a}, // the silver case: brushed aluminium, black print and bands, orange numbers, photo knobs
+    {"PLEXI", 0xff07160f, 0xffeef5ef, 0xffff8c1a, 0xffa3a4a7}, // a clear plexiglass lid over a 303-style board (PlexiArt.h), DNA REAL's knobs and plate
+    {"POP SHOP", 0xff3ea354, 0xff141414, 0xffee7364, 0xfff6dc45, false, 0xffee7364}, // flat print-shop poster: green bars (the face is cobalt, set in HardwareView), black keylines, coral bands, yellow plate, yellow / pink knobs
+    {"808", 0xff161616, 0xffece8dc, 0xfff06a26, 0xffa9aaa7, false, 0xffe9e2c6}, // an early-eighties rhythm machine: charcoal face, cream print, orange legends, cream tabs, grey lower plate, red-orange-yellow-white keys
 };
 inline constexpr int kSkinCount = int(sizeof(kSkins) / sizeof(kSkins[0]));
 
@@ -206,6 +212,17 @@ inline int advance(bool bold) { return bold ? 7 : 6; }
 inline int textWidth(const juce::String &s, int unit, bool bold)
 {
 	return s.isEmpty() ? 0 : (s.length() * advance(bold) - 1) * unit;
+}
+
+// `s`, or as much of it as fits `width` with two dots after it: for names that must all be the same size.
+inline juce::String cutToFit(const juce::String &s, int width, int unit, bool bold)
+{
+	if (textWidth(s, unit, bold) <= width)
+		return s;
+	auto t = s;
+	while (t.isNotEmpty() && textWidth(t + "..", unit, bold) > width)
+		t = t.dropLastCharacters(1);
+	return t.trimEnd() + "..";
 }
 
 // Draws `s` with its top-left at (x, y).

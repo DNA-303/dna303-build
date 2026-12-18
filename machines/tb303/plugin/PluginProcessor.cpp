@@ -107,6 +107,9 @@ p.push_back(knob("accentdecay", "Accent Decay", 0.0f));
     p.push_back(knob("overdrive", "Overdrive", 0.0f));
     p.push_back(knob("mutate", "Mutate", 0.0f));
     p.push_back(knob("delaytime", "Delay Time", 0.45f));
+    p.push_back(knob("delayintensity", "Delay Intensity", 0.5f)); // how hard the sound is driven into the echo (0.5: as before)
+    p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"declick", 1}, "Declick", false)); // part of the patch: saved with each preset
+    p.push_back(knob("seqprob", "Sequencer Skip", 0.0f)); // PROB: the chance the internal sequencer skips a note (0 = off, nothing runs)
     p.push_back(knob("delayfeedback", "Delay Feedback", 0.35f));
     p.push_back(knob("delaymix", "Delay Mix", 0.0f)); // zero = the delay is off
     p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"delaysync", 1}, "Delay Sync", false)); // SHIFT-click the TIME knob
@@ -202,6 +205,17 @@ p.push_back(std::make_unique<AudioParameterChoice>(
     p.push_back(std::make_unique<AudioParameterChoice>(
         ParameterID{"lfo2mode", 1}, "LFO 2 Mode",
         StringArray{"Free", "Sync"}, 0));
+    // LFO 3, the aux LFO (MODS > MODULATION): depth zero is off and costs nothing
+    p.push_back(knob("lfo3rate", "LFO 3 Rate", 0.3f));
+    p.push_back(knob("lfo3depth", "LFO 3 Depth", 0.0f));
+    p.push_back(std::make_unique<AudioParameterChoice>(ParameterID{"lfo3wave", 1}, "LFO 3 Wave", StringArray{"Sine", "Triangle", "Saw", "Square", "Random", "Noise"}, 0));
+    p.push_back(std::make_unique<AudioParameterChoice>(ParameterID{"lfo3mode", 1}, "LFO 3 Mode", StringArray{"Free", "Sync"}, 0));
+    p.push_back(std::make_unique<AudioParameterChoice>(ParameterID{"lfo3dest", 1}, "LFO 3 Destination", StringArray{"Pitch", "FM", "Env Loop", "VCA", "VCO", "Sub", "LFO 1 Rate", "LFO 2 Rate"}, 0));
+    // ENV 2: a routable one-shot envelope (DEPTH 0 = off)
+    p.push_back(knob("env2attack", "Env 2 Attack", 0.05f));
+    p.push_back(knob("env2decay", "Env 2 Decay", 0.4f));
+    p.push_back(std::make_unique<AudioParameterFloat>(ParameterID{"env2depth", 1}, "Env 2 Depth", NormalisableRange<float>(-1.0f, 1.0f, 0.0f), 0.0f));
+    p.push_back(std::make_unique<AudioParameterChoice>(ParameterID{"env2dest", 1}, "Env 2 Destination", StringArray{"VCA", "VCF", "LFO 1 Rate", "LFO 2 Rate", "FM", "VCO"}, 1));
 	// The service trimmers (SERVICE on the bar), as rotations; not automatable, as on the board.
 	// Each one's text is what it alone sets, from its trimmed value.
 	namespace tr = tb303::trims;
@@ -282,7 +296,7 @@ p.push_back(std::make_unique<AudioParameterChoice>(
 	// DIST (the "overdrive" parameter, kept so older presets and host automation still find it), its curve, where it sits, and the
 	// bass-tightening high-pass ahead of it; and the HP position of the filter-mode switch (a separate parameter, so the saved
 	// values of "filtermode" mean what they always did).
-	p.push_back(std::make_unique<AudioParameterChoice>(ParameterID{"driveshape", 1}, "Distortion Curve", StringArray{"Tube", "Transistor", "Asymmetric", "Fold"}, 0));
+	p.push_back(std::make_unique<AudioParameterChoice>(ParameterID{"driveshape", 1}, "Distortion Curve", StringArray{"Tube", "Transistor", "Asymmetric", "Fold", "Overdrive", "Fuzz", "Amp"}, 0));
 	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"drivepost", 1}, "Distortion After Filter", false));
 	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"envinvert", 1}, "Envelope Invert", false));
 	p.push_back(knob("drivetight", "Distortion Tight", 0.0f));
@@ -320,7 +334,7 @@ p.push_back(std::make_unique<AudioParameterChoice>(
 	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"arplatch", 1}, "Arp Latch", false));
 	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"arptwo", 1}, "Arp Two Notes", false));
 	p.push_back(std::make_unique<AudioParameterBool>(ParameterID{"seqtwo", 1}, "Sequencer Two Notes", false));
-	p.push_back(std::make_unique<AudioParameterChoice>(ParameterID{"arpmode", 1}, "Arpeggiator", StringArray{"Off", "Up", "Down", "Up-Down", "Random", "As Played", "Up 2 Oct", "Up 3 Oct"}, 0));
+	p.push_back(std::make_unique<AudioParameterChoice>(ParameterID{"arpmode", 1}, "Arpeggiator", StringArray{"Off", "Up", "Down", "Up-Down", "Random", "As Played", "Up 2 Oct", "Up 3 Oct", "Random +1 Oct", "Random +2 Oct", "Pendulum"}, 0));
 	{ // MICRO TUNING: the built-in tunings, then FILE (a loaded .tun / .scl)
 		StringArray names;
 		for (const auto &t : tb303::tunings())
@@ -489,6 +503,9 @@ TB303Processor::TB303Processor(const juce::MemoryBlock *rom, lemus::Artwork artw
     m_dlyLfo = get("delaylfo");
     m_userLevel = get("userlevel");
     m_dlyTime = get("delaytime");
+    m_dlyIntensity = get("delayintensity");
+    m_declickOn = get("declick");
+    m_seqProb = get("seqprob");
     m_dlyFeedback = get("delayfeedback");
     m_dlyMix = get("delaymix");
     m_dlySync = get("delaysync");
@@ -533,6 +550,8 @@ TB303Processor::TB303Processor(const juce::MemoryBlock *rom, lemus::Artwork artw
     m_lfo2Dest = get("lfo2dest");
     m_lfo2Wave = get("lfo2wave");
     m_lfo2Mode = get("lfo2mode");
+    m_lfo3Rate = get("lfo3rate"); m_lfo3Depth = get("lfo3depth"); m_lfo3Wave = get("lfo3wave"); m_lfo3Mode = get("lfo3mode"); m_lfo3Dest = get("lfo3dest");
+    m_env2Attack = get("env2attack"); m_env2Decay = get("env2decay"); m_env2Depth = get("env2depth"); m_env2Dest = get("env2dest");
 	m_mode = get(kModeId);
 	m_track = get(kTrackId);
 	m_sync = get("sync");
@@ -569,12 +588,20 @@ void TB303Processor::renderVoice(float *out, int n, int at)
 		const int chunk = std::min(n - done, m_lfoBlockSize);
 		const int loopSrc = m_envLoop ? juce::roundToInt(m_envLoop->load()) : 0; // 7: LFO 1, 8: LFO 2 (each LFO cycle starts the envelopes again)
 		const double lfoBefore = loopSrc >= 7 ? m_voice.lfoPhase(loopSrc - 7) : 0.0;
+		const bool lfo3Loop = m_blockControls.lfo3Depth > 0.0 && m_blockControls.lfo3Destination == 2; // LFO 3 > ENV LOOP
+		const double lfo3Before = m_voice.lfoPhase(2);
+		// LFO SYNC in POLY: every voice's LFO runs with the first one's (one that had slept used to come back out of step)
+		if (m_polyOn)
+			for (auto &ex : m_extra)
+				for (int l = 0; l < 3; ++l)
+					if ((l == 2 ? m_blockControls.lfo3Mode : l ? m_blockControls.lfo2Mode : m_blockControls.lfoMode) == 1)
+						ex.voice.followLfo(m_voice, l);
 		m_voice.advanceLfo(chunk, m_lfoBpm);
-		const bool lfoWrapped = loopSrc >= 7 && m_voice.lfoPhase(loopSrc - 7) < lfoBefore;
+		const bool lfoWrapped = (loopSrc >= 7 && m_voice.lfoPhase(loopSrc - 7) < lfoBefore) || (lfo3Loop && m_voice.lfoPhase(2) < lfo3Before);
 		if (lfoWrapped && m_voiceGate)
 			m_voice.retrigger();
 
-		if (m_asleep && !m_voice.warming()) { // (a voice still settling after a change of oversampling stays awake until done)
+		if (m_asleep && !m_voice.switching()) { // (a voice still settling after a change of oversampling stays awake until done)
 			juce::FloatVectorOperations::clear(out + done, chunk);
 			if (tap) {
 				juce::FloatVectorOperations::clear(s1 + done, chunk);
@@ -600,7 +627,7 @@ void TB303Processor::renderVoice(float *out, int n, int at)
 
 		// POLY: the other three voices, added in while they sound.
 		for (auto &ex : m_extra) {
-			if (ex.asleep && !ex.voice.warming())
+			if (ex.asleep && !ex.voice.switching())
 				continue;
 			ex.voice.advanceLfo(chunk, m_lfoBpm);
 			if (lfoWrapped && ex.gate)
@@ -608,7 +635,7 @@ void TB303Processor::renderVoice(float *out, int n, int at)
 			ex.voice.render(m_polyTmp.data(), chunk);
 			juce::FloatVectorOperations::add(out + done, m_polyTmp.data(), chunk);
 			const auto range = juce::FloatVectorOperations::findMinAndMax(m_polyTmp.data(), chunk);
-			if (ex.gate || ex.voice.warming() || std::max(-range.getStart(), range.getEnd()) > 1e-6f) {
+			if (ex.gate || ex.voice.switching() || std::max(-range.getStart(), range.getEnd()) > 1e-6f) {
 				ex.quiet = 0;
 			} else {
 				const auto pr = ex.voice.probe();
@@ -616,7 +643,7 @@ void TB303Processor::renderVoice(float *out, int n, int at)
 					ex.from = pr;
 				ex.quiet += chunk;
 				if (ex.quiet >= int(0.1 * m_rate)) {
-					if (std::abs(pr.meg - ex.from.meg) > 1e-4 || std::abs(pr.accentSweep - ex.from.accentSweep) > 1e-4 ||
+					if ((quality() != kEco && std::abs(pr.meg - ex.from.meg) > 1e-4) || std::abs(pr.accentSweep - ex.from.accentSweep) > 1e-4 ||
 						std::abs(pr.veg - ex.from.veg) > 1e-9) {
 						ex.from = pr;
 						ex.quiet = chunk;
@@ -650,7 +677,7 @@ void TB303Processor::renderVoice(float *out, int n, int at)
 	// Sleep once the gate is closed, the output has stayed under -120 dB for 100 ms, and the
 	// envelopes haven't moved in that time: the MEG can take 4 s to empty at full DECAY, and the
 	// accent sweep rests at about 3.2 V, not 0. Waking just carries on from the settled state.
-	if (m_voiceGate || m_voice.warming() || std::max(-minOut, maxOut) > 1e-6f) {
+	if (m_voiceGate || m_voice.switching() || std::max(-minOut, maxOut) > 1e-6f) {
 		m_quietSamples = 0;
 		return;
 	}
@@ -665,7 +692,8 @@ void TB303Processor::renderVoice(float *out, int n, int at)
 	if (m_quietSamples < int(0.1 * m_rate))
 		return;
 
-	if (std::abs(p.meg - m_quietFrom.meg) > 1e-4 || std::abs(p.accentSweep - m_quietFrom.accentSweep) > 1e-4 ||
+	// (ECO does not wait for the decay envelope to empty, up to 4 s at full DECAY: the next note starts it afresh)
+	if ((quality() != kEco && std::abs(p.meg - m_quietFrom.meg) > 1e-4) || std::abs(p.accentSweep - m_quietFrom.accentSweep) > 1e-4 ||
 		std::abs(p.veg - m_quietFrom.veg) > 1e-9) {
 		m_quietFrom = p; // still settling: watch the next 100 ms
 		m_quietSamples = n;
@@ -729,6 +757,12 @@ bool TB303Processor::isBusesLayoutSupported(const BusesLayout &layouts) const
 
 static double delayDivBeatsSec(double t, double bpm) { return TB303Processor::delayDivBeats(TB303Processor::delayDivIndex(float(t))) * 60.0 / bpm; }
 
+bool TB303Processor::harshSource() const
+{
+	return m_smooth->load() > 0.5f && (m_sid->load() > 0.5f || (m_subSync->load() > 0.5f && m_softSync->load() < 0.5f) ||
+	                                  ((juce::roundToInt(m_driveShape->load()) == 3 || juce::roundToInt(m_driveShape->load()) == 5) && m_overdrive->load() > 0.02f * kDistKnee) || m_userWave->load() > 0.5f);
+}
+
 void TB303Processor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
 	for (auto &b : m_dlyBuf)
@@ -745,13 +779,27 @@ void TB303Processor::prepareToPlay(double sampleRate, int samplesPerBlock)
 		t.assign(size_t(std::max(samplesPerBlock, 4096)), 0.0f);
 	calibrationChanged();
 	applyCalibration();
+	// The voices start at the oversampling this setting plays at, so nothing has to change once the sound has begun
+	// (ECO, HIGH, POLY and a BOUNCE export used to start with half a second of silence).
+	if ((m_poly->load() > 0.5f) != m_polyOn) {
+		m_polyOn = !m_polyOn;
+		m_arpSounding = m_arpSounding2 = -1;
+		m_arpCount = m_arpDown = 0;
+		m_midi.allNotesOff();
+		polyAllOff();
+		forgetExtraDrone(0);
+		m_midiActive = false;
+		m_linesStale = true;
+	}
+	const int plain = stagesFor(quality(), tb303::Voice::baseStagesFor(sampleRate), isNonRealtime(), m_polyOn);
+	const int stages = harshSource() ? std::min(3, plain + 1) : plain;
 	m_voice.setControls(currentControls());
-	m_voice.prepare(sampleRate, samplesPerBlock);
+	m_voice.prepare(sampleRate, samplesPerBlock, stages);
 	{
 		auto ec = currentControls();
 		for (auto &ex : m_extra) {
 			ex.voice.setControls(ec);
-			ex.voice.prepare(sampleRate, samplesPerBlock);
+			ex.voice.prepare(sampleRate, samplesPerBlock, stages);
 			ex.asleep = true;
 			ex.gate = false;
 		}
@@ -809,7 +857,10 @@ tb303::Controls TB303Processor::currentControls() const
     c.filterFm = m_filterFm->load();
     c.fmWaveMorph = m_fmWaveMorph->load();
     c.keyTrack = m_keyTrack->load();
-    c.overdrive = m_overdrive->load();
+    { // DIST: the first 60 % of the knob is the whole of the old one; above that the sound breaks up
+        const double d = double(m_overdrive->load());
+        c.overdrive = d <= double(kDistKnee) ? d / double(kDistKnee) : 1.0 + (d - double(kDistKnee)) / (1.0 - double(kDistKnee));
+    }
     c.mutate = m_mutate->load();
     c.feedback = m_feedback->load();
     c.auxAttack = m_auxAttack->load();
@@ -839,6 +890,10 @@ tb303::Controls TB303Processor::currentControls() const
     c.lfo2Destination = juce::roundToInt(m_lfo2Dest->load());
     c.lfo2Wave = juce::roundToInt(m_lfo2Wave->load());
     c.lfo2Mode = juce::roundToInt(m_lfo2Mode->load());
+    c.lfo3Rate = m_lfo3Rate->load(); c.lfo3Depth = m_lfo3Depth->load();
+    c.declick = m_declickOn != nullptr && m_declickOn->load() > 0.5f;
+    c.lfo3Wave = juce::roundToInt(m_lfo3Wave->load()); c.lfo3Mode = juce::roundToInt(m_lfo3Mode->load()); c.lfo3Destination = juce::roundToInt(m_lfo3Dest->load());
+    c.env2Attack = m_env2Attack->load(); c.env2Decay = m_env2Decay->load(); c.env2Depth = m_env2Depth->load(); c.env2Destination = juce::roundToInt(m_env2Dest->load());
     c.sweepSpeed = juce::roundToInt(m_sweepSpeed->load());
     c.accentSweepMode = juce::roundToInt(m_accentSweepMode->load());
     c.filterSlope = juce::roundToInt(m_filterSlope->load());
@@ -864,6 +919,7 @@ tb303::Controls TB303Processor::currentControls() const
     c.unisonSpread = double(m_unisonSpread->load());
     c.filterType = juce::roundToInt(m_filterType->load());
     c.lite = m_polyOn;
+    c.controlDiv = quality() != kEco ? 1 : m_rate >= 176000 ? 8 : m_rate >= 88000 ? 4 : 2; // ECO: the envelopes at about 24 kHz
     c.extendedResonance = juce::roundToInt(m_resonanceRange->load()) == 1;
 	return c;
 }
@@ -1145,15 +1201,36 @@ juce::String TB303Processor::randomizePatch(int style) // style: 0 REGULAR, 1 WI
 	set("filterfm", KC(0.0f, 0.5f, 0.12f));
 	set("keytrack", K(0.0f, 1.0f));
 	// DIST: kept gentle, a random patch must never startle the listener (WILD tops out lower than it used to, FOLD is rare and lower still)
-	const int driveShape = pick("driveshape", {3, 3, 2, 0.5f});
-	set("overdrive", juce::jmin(KC(0.0f, 0.6f, 0.15f), style == 1 ? 0.4f : 0.3f, driveShape == 3 ? 0.2f : 1.0f));
-	set("mutate", KC(0.0f, 0.4f, 0.08f));
+	const int driveShape = pick("driveshape", {3, 3, 2, 0.5f, 2, 1, 1.5f});
+	set("overdrive", kDistKnee * juce::jmin(KC(0.0f, 0.6f, 0.15f), style == 1 ? 0.4f : 0.3f, driveShape == 3 || driveShape == 5 ? 0.2f : 1.0f));
+	set("mutate", 0.0f); // MUTATE is retired from the panel: random patches leave it off
 	set("feedback", KC(0.0f, 0.5f, 0.15f));
-	set("auxattack", juce::jmin(K(0.0f, 1.0f), 0.25f)); // a slow aux attack would hold the note back
-	set("auxdecay", K(0.0f, 1.0f));
-	set("auxvelocity", K(0.0f, 1.0f));
-	set("auxfilter", K(0.25f, 0.75f)); // bipolar: 0.5 is centre
-	set("auxvca", K(0.35f, 0.65f));
+	// The aux envelopes (ENV and ENV 2) belong to WILD alone: SAFE and REGULAR leave both neutral, so they don't touch the sound
+	if (style == 1) {
+		set("auxattack", juce::jmin(K(0.0f, 1.0f), 0.25f)); // a slow aux attack would hold the note back
+		set("auxdecay", K(0.0f, 1.0f));
+		set("auxvelocity", K(0.0f, 1.0f));
+		set("auxfilter", K(0.25f, 0.75f)); // bipolar: 0.5 is centre
+		// ENV 2: about two patches in three, to anything but the VCA (as AUX VCA, a jump in the volume clicks)
+		const bool use2 = U(0.0f, 1.0f) < 0.65f;
+		set("env2attack", juce::jmin(U(0.0f, 1.0f), 0.3f));
+		set("env2decay", U(0.1f, 0.8f));
+		set("env2depth", use2 ? (U(0.0f, 1.0f) < 0.5f ? U(0.2f, 0.45f) : U(0.55f, 0.85f)) : 0.5f); // bipolar: 0.5 is off; never the very ends
+		set("env2dest", float(juce::jlimit(1, 5, 1 + int(U(0.0f, 5.0f)))) / 5.0f);
+	} else {
+		set("auxfilter", 0.5f);
+		set("env2depth", 0.5f);
+	}
+	set("auxvca", 0.5f); // AUX VCA is not randomised (it made notes click): always neutral, no change to the volume
+	{ // LFO 3 is used only now and then (about one patch in seven), and gently; otherwise it is left off
+		const bool use3 = U(0.0f, 1.0f) < 0.15f;
+		set("lfo3depth", use3 ? U(0.1f, 0.35f) : 0.0f);
+		if (use3) {
+			set("lfo3rate", U(0.15f, 0.6f));
+			set("lfo3wave", float(juce::jlimit(0, 4, int(U(0.0f, 5.0f)))) / 5.0f); // not NOISE
+			set("lfo3dest", float(juce::jlimit(0, 7, int(U(0.0f, 8.0f)))) / 7.0f);
+		}
+	}
 	// The pitch envelopes stay at their normal state, exactly zero (0.5 is the centre of the bipolar knob), in SAFE and REGULAR. WILD may
 	// bend them: each one about half the time, a moderate amount either way.
 	auto pitchEnv = [&]() { return style == 1 && U(0.0f, 1.0f) < 0.5f ? 0.5f + (U(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) * U(0.08f, 0.3f) : 0.5f; };
@@ -1192,7 +1269,7 @@ juce::String TB303Processor::randomizePatch(int style) // style: 0 REGULAR, 1 WI
 	// and spread, the delay, the user wave switch / level / position, and the full cut-off range (all are set-up, not sound design).
 	set("vcaattack", style == 2 ? 0.0f : juce::jmin(K(0.0f, 0.12f), 0.08f));
 	set("vcfattack", style == 2 ? 0.0f : juce::jmin(K(0.0f, 0.25f), 0.15f));
-	set("drivetight", m_params.getParameter("overdrive") != nullptr && m_params.getParameter("overdrive")->getValue() > 0.1f ? K(0.0f, 0.7f) : 0.0f);
+	set("drivetight", m_params.getParameter("overdrive") != nullptr && m_params.getParameter("overdrive")->getValue() > 0.1f * kDistKnee ? K(0.0f, 0.7f) : 0.0f);
 	set("sidpw", K(0.2f, 0.8f));
 	if (auto *prm = m_params.getParameter("sid")) // the C64 SID oscillator: now and then (SAFE 1 in 10, REGULAR 1 in 5, WILD 2 in 5); otherwise off
 		prm->setValueNotifyingHost(U(0.0f, 1.0f) < (style == 2 ? 0.1f : style == 1 ? 0.4f : 0.2f) ? 1.0f : 0.0f);
@@ -1345,8 +1422,8 @@ void TB303Processor::polyNoteOn(int note, int velocity)
 			if (m_slotAge[i] < m_slotAge[pick])
 				pick = i;
 	}
-	if (m_slotNote[pick] >= 0)
-		m_polyMidi[pick].allNotesOff();
+	if (m_polyMidi[pick].lines().gate) // still sounding (held, or on the pedal): it ends here, so the new note is struck, not slid to
+		m_polyMidi[pick].drop();
 	m_polyMidi[pick].noteOn(note, velocity);
 	m_slotNote[pick] = note;
 	m_slotCh[pick] = m_pendingCh;
@@ -1371,8 +1448,8 @@ void TB303Processor::seqSecondSet(int want)
 			pick = i;
 	if (pick < 0)
 		pick = 1;
-	if (m_slotNote[pick] >= 0)
-		m_polyMidi[pick].allNotesOff();
+	if (m_polyMidi[pick].lines().gate) // still sounding (held, or on the pedal): it ends here, so the new note is struck, not slid to
+		m_polyMidi[pick].drop();
 	m_polyMidi[pick].noteOn(want, 100);
 	m_slotNote[pick] = want;
 	m_slotCh[pick] = m_pendingCh;
@@ -1389,6 +1466,13 @@ void TB303Processor::polyNoteOff(int note)
 			m_slotAge[i] = ++m_polyClock; // free since now: the longest-free voice is dealt first
 			return;
 		}
+}
+
+// DRONE's memory of the extra voices' last notes, from voice `from` on: dropped when those voices go out of use.
+void TB303Processor::forgetExtraDrone(int from)
+{
+	for (int k = std::max(0, from); k < 3; ++k)
+		m_extraDroneValid[k] = false;
 }
 
 void TB303Processor::polyAllOff()
@@ -1428,6 +1512,7 @@ void TB303Processor::updateExtras()
 // Each voice's controls: this block's, plus what the pitch wheel / the note's own MPE channel says.
 void TB303Processor::applyMpe()
 {
+	// (a voice keeps its last note's micro tuning while it rings out, so letting go of a key never bends it)
 	const bool mpe = mpeOn();
 	auto make = [&](int channel, int note) {
 		auto c = m_blockControls;
@@ -1454,7 +1539,7 @@ void TB303Processor::applyMpe()
 	}
 	m_voice.setControls(make(ch0, m_voiceNote));
 	for (size_t k = 0; k < 3; ++k)
-		m_extra[k].voice.setControls(make(m_polyOn ? m_slotCh[k + 1] : 0, m_polyOn ? m_slotNote[k + 1] : -1));
+		m_extra[k].voice.setControls(make(m_polyOn ? m_slotCh[k + 1] : 0, m_polyOn ? m_polyMidi[k + 1].lines().note : -1));
 }
 
 void TB303Processor::arpNoteOn(int n)
@@ -1495,7 +1580,7 @@ void TB303Processor::arpStep()
 		keys[i] = m_arpHeld[i];
 	if (mode != 5)
 		std::sort(keys, keys + n);
-	const int octs = mode == 6 ? 2 : mode == 7 ? 3 : 1;
+	const int octs = mode == 6 || mode == 8 ? 2 : mode == 7 || mode == 9 ? 3 : 1; // RANDOM +1 / +2: random over two or three octaves
 	int run[48], total = 0;
 	for (int o = 0; o < octs; ++o)
 		for (int i = 0; i < n; ++i)
@@ -1504,7 +1589,14 @@ void TB303Processor::arpStep()
 	if (total == 0)
 		return;
 	int pos = m_arpPos;
-	if (mode == 4) {
+	if (mode == 10) { // PENDULUM: back and forth, each end note played twice (1 2 3 3 2 1 1 2 ...)
+		if (pos < 0 || pos >= total) { pos = 0; m_arpDir = 1; }
+		else {
+			pos += m_arpDir;
+			if (pos >= total) { pos = total - 1; m_arpDir = -1; }
+			else if (pos < 0) { pos = 0; m_arpDir = 1; }
+		}
+	} else if (mode == 4 || mode == 8 || mode == 9) {
 		m_arpRng = m_arpRng * 1664525u + 1013904223u;
 		pos = int((m_arpRng >> 8) % uint32_t(total));
 	} else if (mode == 2) {
@@ -1531,7 +1623,12 @@ void TB303Processor::arpStep()
 	m_arpSounding2 = -1;
 	m_arpSounding = run[pos];
 	arpNoteOn(m_arpSounding);
-	if (m_polyOn && m_arpTwo != nullptr && m_arpTwo->load() > 0.5f) { // 2 NOTES: the next note of the run sounds with it (a fifth above, with one note held)
+	// 2 NOTES: only the last step of each run through the arpeggio gets its second note (the next note of the run, or a fifth above
+	// with one key held), so the cycle ends on a chord
+	if (total != m_arpRunTotal) { m_arpRunTotal = total; m_arpRunStep = 0; }
+	const bool lastOfRun = (m_arpRunStep % total) == total - 1;
+	++m_arpRunStep;
+	if (m_polyOn && m_arpTwo != nullptr && m_arpTwo->load() > 0.5f && lastOfRun) {
 		const int other = total > 1 ? run[(pos + 1) % total] : run[pos] + 7;
 		if (other != m_arpSounding && other >= 0 && other < 128) {
 			m_arpSounding2 = other;
@@ -1724,6 +1821,8 @@ void TB303Processor::handleMidi(const juce::MidiMessage &m)
 	} else if (m.isAllNotesOff() || m.isAllSoundOff()) {
 		while (m_xposeCount > 0)
 			xposeRemove(m_xposeStack[m_xposeCount - 1]);
+		m_arpCount = m_arpDown = 0; // the arp stops too
+		arpStop();
 		if (m_polyOn)
 			polyAllOff();
 		else
@@ -1777,12 +1876,53 @@ int TB303Processor::scopeSnapshot(float *out, int n) const
 void TB303Processor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBuffer &midi)
 {
 	processBlockInner(buffer, midi);
+	if (m_declickOn != nullptr && m_declickOn->load() > 0.5f) { // DECLICK (a patch setting): heals steps in the synth's waveform
+		// A click is a jump far larger than anything the waveform did in the last ~20 ms (a saw's or square's own edges repeat every
+		// cycle, so they set the level and are left alone). At such a jump the output is held continuous with where it was heading,
+		// and the difference fades away over about 1.5 ms: the step becomes a quick smooth glide, the sound between clicks untouched.
+		const int nn = buffer.getNumSamples();
+		const double srr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
+		const float heal = float(std::exp(-1.0 / (0.0015 * srr))), forget = float(std::exp(-1.0 / (0.02 * srr)));
+		for (int ch = 0; ch < std::min(2, buffer.getNumChannels()); ++ch) {
+			auto &s = m_declick[size_t(ch)];
+			float *x = buffer.getWritePointer(ch);
+			for (int i = 0; i < nn; ++i) {
+				const float in = x[i];
+				const float predicted = 2.0f * s.y1 - s.y2;  // where the waveform was heading
+				const float jump = std::abs(in + s.off - predicted);
+				s.peak = std::max(jump, s.peak * forget);       // the largest change of the last ~20 ms
+				if (jump > 4.0f * s.ref && jump > 0.02f)        // far beyond anything recent: a click
+					s.off = predicted - in;                      // continue smoothly from where it was
+				s.ref = std::max(s.ref * forget, std::min(jump, s.peak)); // the recent level, set after the test so a click can't hide itself
+				const float out = in + s.off;
+				s.off *= heal;
+				s.y2 = s.y1;
+				s.y1 = out;
+				x[i] = out;
+			}
+		}
+	}
+	{ // the POLY switch's fade, on the synth only (the echoes and the reverb ring on through it)
+		const int nn = buffer.getNumSamples();
+		const double srr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
+		const float step = float(1.0 / (0.005 * srr));
+		const float goal = m_polyFadeOut ? 0.0f : 1.0f;
+		if (m_polyFade != goal || goal < 1.0f)
+			for (int i = 0; i < nn; ++i) {
+				m_polyFade = goal > m_polyFade ? std::min(goal, m_polyFade + step) : std::max(goal, m_polyFade - step);
+				const float g = m_polyFade * m_polyFade * (3.0f - 2.0f * m_polyFade); // an S-curve: no corner at either end
+				for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+					buffer.getWritePointer(ch)[i] *= g;
+			}
+	}
 	// The footer scope keeps every few samples of what went out, mono.
 	const int n = buffer.getNumSamples();
 	if (n <= 0 || buffer.getNumChannels() < 1)
 		return;
-	// DELAY: a stereo ping-pong echo. The sound goes into the left tape; each echo is darkened (a low-pass at 3.5 kHz) and gently
-	// saturated before it goes round to the other side, like an old analog delay. MIX at zero bypasses it.
+	// DELAY: a stereo ping-pong echo, voiced after the Korg monotron DELAY's PT2399 echo chip. The sound goes into the left line; each
+	// echo is darkened, gently saturated and goes round to the other side. Like the chip's, the repeats grow grainier the higher
+	// FEEDBACK is set (a smooth, rounded loss of resolution, not a hard bit-crush, so nothing aliases) and darker the longer the time
+	// (the chip's clock slows down). MIX at zero bypasses it.
 	{
 		juce::ScopedNoDenormals noDenormals; // the fading echoes would otherwise slow the CPU as they die away
 		const float mix = m_dlyMix->load();
@@ -1804,11 +1944,28 @@ void TB303Processor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBu
 			const double target = m_dlySync->load() > 0.5f
 			                          ? juce::jlimit(0.03, 2.0, delayDivBeatsSec(knobT, bpmNow))   // synced: a note value of the tempo
 			                          : 0.04 * std::pow(25.0, knobT); // free: 40 ms to 1 s
-			const float fbTarget = 0.92f * m_dlyFeedback->load();
+			// FEEDBACK: up to 0.92 over most of the knob; the last fifth climbs to just past unity, where the tanh in the loop holds the
+			// echoes at a low, steady howl instead of letting them build up and overload
+			const float fbK = m_dlyFeedback->load();
+			const float fbTarget = fbK < 0.8f ? 0.92f * fbK : 0.736f + (fbK - 0.8f) * 1.42f; // 0.736 at 0.8, 1.02 at the top
 			const float smK = float(1.0 - std::exp(-1.0 / (0.005 * sr))); // MIX and FEEDBACK glide over 5 ms: no zipper noise
-			const float lpK = float(1.0 - std::exp(-6.2831853 * 3500.0 / sr));
+			// darker past 0.3 s, as the chip's slower clock gives (down to 1.8 kHz at two seconds)
+			const double fcNow = juce::jlimit(1800.0, 3500.0, 3500.0 * std::pow(0.3 / juce::jmax(0.05, m_dlyTimeSm), 0.4));
+			const float lpK = float(1.0 - std::exp(-6.2831853 * fcNow / sr));
+			// GRIT: the resolution the echoes are kept at, from 15 bits at FEEDBACK zero to about 9 at the top (gentle, not prominent)
+			const float fbKnob = m_dlyFeedback->load();
+			const float step = 2.0f * std::exp2(-(15.0f - 6.0f * fbKnob * std::sqrt(fbKnob)));
+			auto grit = [step](float x) { // a staircase with rounded corners (s 0.9): smooth, so no aliasing edges
+				return x - 0.9f * step * 0.15915494f * std::sin(6.2831853f * x / step);
+			};
 			float *l = buffer.getWritePointer(0);
 			float *r = nCh > 1 ? buffer.getWritePointer(1) : nullptr;
+			// INTENSITY: the send into the echo, from a quarter (faint, clean) through 1 at the middle (as before) to 3 (loud repeats that the
+			// loop's tanh saturates like hot tape; the echoes' level is held back so it never overloads)
+			const float intensity = m_dlyIntensity != nullptr ? m_dlyIntensity->load() : 0.5f;
+			const float drive = intensity < 0.5f ? 0.25f + 1.5f * intensity : 1.0f + 4.0f * (intensity - 0.5f);
+			// the echoes' level comes back down as the drive goes up: more saturation and grit, not more volume (never overloads)
+			const float makeup = drive > 1.0f ? 1.0f / drive : 1.0f;
 			// DELAY TIME MOD: LFO 1 or LFO 2 (by its own DEPTH knob) sweeps the echo time up and down, up to an octave each way. The LFO's value is
 			// taken once a block and glided across it.
 			const int dlyLfo = m_dlyLfo != nullptr ? juce::roundToInt(m_dlyLfo->load()) : 0;
@@ -1818,7 +1975,11 @@ void TB303Processor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBu
 			m_dlyLfoPrev = lfoEnd;
 			const double maxT = 0.95 * double(len) / sr;
 			for (int i = 0; i < n; ++i) {
-				m_dlyTimeSm += (target - m_dlyTimeSm) * 0.0008;
+				{ // glide to a new time like tape: smooth, and never faster than 0.25 s per second (the echoes bend at most about four
+				  // semitones while the time moves), so turning or jumping TIME never zips or clicks
+					const double maxStep = 0.25 / sr;
+					m_dlyTimeSm += juce::jlimit(-maxStep, maxStep, (target - m_dlyTimeSm) * 0.0008);
+				}
 				double timeNow = m_dlyTimeSm;
 				if (lfoDepthNow > 0.0) {
 					const double lv = lfoStart + (lfoEnd - lfoStart) * (double(i + 1) / double(n));
@@ -1836,16 +1997,16 @@ void TB303Processor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBu
 				const float yr = m_dlyBuf[1][size_t(i0)] + fr * (m_dlyBuf[1][size_t(i1)] - m_dlyBuf[1][size_t(i0)]);
 				m_dlyLp[0] += lpK * (yl - m_dlyLp[0]);
 				m_dlyLp[1] += lpK * (yr - m_dlyLp[1]);
-				const float in = r != nullptr ? 0.5f * (l[i] + r[i]) : l[i];
+				const float in = drive * (r != nullptr ? 0.5f * (l[i] + r[i]) : l[i]);
 				if (r != nullptr) { // ping-pong: left feeds right, right feeds back to left
-					m_dlyBuf[0][size_t(m_dlyPos)] = in + fb * std::tanh(m_dlyLp[1]);
-					m_dlyBuf[1][size_t(m_dlyPos)] = fb * std::tanh(m_dlyLp[0]);
+					m_dlyBuf[0][size_t(m_dlyPos)] = in + grit(fb * std::tanh(m_dlyLp[1]));
+					m_dlyBuf[1][size_t(m_dlyPos)] = grit(fb * std::tanh(m_dlyLp[0]));
 				} else {
-					m_dlyBuf[0][size_t(m_dlyPos)] = in + fb * std::tanh(m_dlyLp[0]);
+					m_dlyBuf[0][size_t(m_dlyPos)] = in + grit(fb * std::tanh(m_dlyLp[0]));
 				}
-				l[i] += m_dlyMixSm * yl;
+				l[i] += m_dlyMixSm * makeup * yl;
 				if (r != nullptr)
-					r[i] += m_dlyMixSm * yr;
+					r[i] += m_dlyMixSm * makeup * yr;
 				if (++m_dlyPos >= len)
 					m_dlyPos = 0;
 			}
@@ -1868,6 +2029,19 @@ void TB303Processor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBu
 				x[i] = std::copysign(0.89f + 0.11f * std::tanh((a - 0.89f) * (1.0f / 0.11f)), x[i]);
 		}
 	}
+	{ // the level meter beside the badge: each channel's peak since the editor last looked, and its RMS over ~300 ms
+		const int chans = juce::jmin(2, buffer.getNumChannels());
+		const double k = 1.0 - std::exp(-double(n) / (0.3 * juce::jmax(1.0, getSampleRate())));
+		for (int ch = 0; ch < 2; ++ch) {
+			const float *x = buffer.getReadPointer(juce::jmin(ch, chans - 1));
+			float pk = 0.0f; double sq = 0.0;
+			for (int i = 0; i < n; ++i) { const float a = std::abs(x[i]); pk = juce::jmax(pk, a); sq += double(x[i]) * x[i]; }
+			m_meterMs[ch] += (sq / juce::jmax(1, n) - m_meterMs[ch]) * k;
+			m_meterRms[ch].store(float(std::sqrt(m_meterMs[ch])), std::memory_order_relaxed);
+			float old = m_meterPeak[ch].load(std::memory_order_relaxed);
+			while (pk > old && !m_meterPeak[ch].compare_exchange_weak(old, pk, std::memory_order_relaxed)) {}
+		}
+	}
 	const float *d = buffer.getReadPointer(0);
 	uint32_t w = m_oscWrite.load(std::memory_order_relaxed);
 	for (int i = 0; i < n; ++i)
@@ -1888,24 +2062,23 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 	juce::ScopedNoDenormals noDenormals;
 	const int n = buffer.getNumSamples();
 	// Sound quality: the voice's oversampling follows the plugin-wide setting (and, for BOUNCE,
-	// whether the host is rendering offline). Changing it restarts the voice circuit.
+	// whether the host is rendering offline).
 	// SMOOTH: while a harsh source is running (the SID oscillator, hard sync, the FOLD distortion curve, the user wavetable) each voice renders
 	// one step further up (never past 8x): fewer aliases, no loss of top end. Off, nothing changes.
-	const bool harsh = m_smooth->load() > 0.5f && (m_sid->load() > 0.5f || (m_subSync->load() > 0.5f && m_softSync->load() < 0.5f) ||
-	                                              (m_driveShape->load() > 2.5f && m_overdrive->load() > 0.02f) || m_userWave->load() > 0.5f);
+	const bool harsh = harshSource();
 	auto smoothStages = [harsh](int s) { return harsh ? std::min(3, s + 1) : s; };
-	{ // a change of oversampling restarts a voice's circuit: one voice per block, so the cost is never all in one block
+	{ // a change of oversampling: one voice per block, each with a fade of a few milliseconds
 		bool changed = false;
-		auto apply = [&](tb303::Voice &v, int want) {
-			if (v.stages() == want || changed || v.warming())
+		auto apply = [&](tb303::Voice &v, int want, bool silent) {
+			if (v.stages() == want || changed || v.switching())
 				return;
 			changed = true;
-			v.setStages(want);
+			v.setStages(want, !silent);
 		};
-		apply(m_voice, smoothStages(stagesFor(quality(), m_voice.baseStages(), isNonRealtime(), m_polyOn)));
+		apply(m_voice, smoothStages(stagesFor(quality(), m_voice.baseStages(), isNonRealtime(), m_polyOn)), m_asleep);
 		if (m_polyOn || !m_extra[0].asleep || !m_extra[1].asleep || !m_extra[2].asleep)
 			for (auto &ex : m_extra)
-				apply(ex.voice, smoothStages(stagesFor(quality(), ex.voice.baseStages(), isNonRealtime(), m_polyOn)));
+				apply(ex.voice, smoothStages(stagesFor(quality(), ex.voice.baseStages(), isNonRealtime(), m_polyOn)), ex.asleep);
 	}
 	const int channels = buffer.getNumChannels();
 
@@ -1953,7 +2126,7 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
         controls.filterSlope != was.filterSlope ||
         controls.filterMode != was.filterMode || controls.driveShape != was.driveShape || controls.drivePost != was.drivePost || controls.envInvert != was.envInvert || controls.driveTight != was.driveTight || controls.unisonVoices != was.unisonVoices || controls.unisonSpread != was.unisonSpread ||
         controls.filterType != was.filterType ||
-        controls.lite != was.lite ||
+        controls.lite != was.lite || controls.controlDiv != was.controlDiv ||
         controls.vcaAttackDest != was.vcaAttackDest ||
         controls.vcaAttack != was.vcaAttack ||
         controls.vcfAttack != was.vcfAttack ||
@@ -2109,6 +2282,8 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 	bool linesDirty = std::exchange(m_linesStale, false); // a loaded board's lines to the voice
 	if (polyVoiceCount() != m_polyVoices) { // the voice count changed: everything let go
 		m_polyVoices = polyVoiceCount();
+		forgetExtraDrone(m_polyVoices - 1);
+		linesDirty = true;
 		if (m_polyOn) // voices no longer in use let go of their notes (they ring out; nothing is cut)
 			for (int i = m_polyVoices; i < 4; ++i)
 				if (m_slotNote[i] >= 0) {
@@ -2117,13 +2292,33 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 					m_slotAge[i] = ++m_polyClock;
 				}
 	}
-	if ((m_poly->load() > 0.5f) != m_polyOn) { // POLY switched: everything let go
+	const bool polyWanted = m_poly->load() > 0.5f;
+	// first fade the synth out and switch once it is silent; when nothing is sounding the switch is made at once (so notes that
+	// arrive with the switch are not lost)
+	m_polyFadeOut = polyWanted != m_polyOn && m_polyFade > 0.0f;
+	if (m_polyFadeOut) { // notes that arrive while the synth fades out wait for the switch (one block) instead of being cut by it
+		for (const auto ev : midi)
+			m_polyPendingMidi.addEvent(ev.getMessage(), 0);
+		midi.clear();
+		midiIt = midi.cbegin();
+	} else if (!m_polyPendingMidi.isEmpty()) {
+		juce::MidiBuffer merged;
+		for (const auto ev : m_polyPendingMidi)
+			merged.addEvent(ev.getMessage(), 0);
+		for (const auto ev : midi)
+			merged.addEvent(ev.getMessage(), ev.samplePosition);
+		m_polyPendingMidi.clear();
+		midi.swapWith(merged);
+		midiIt = midi.cbegin();
+	}
+	if (polyWanted != m_polyOn && !m_polyFadeOut) { // POLY switched: everything let go
 		m_polyOn = !m_polyOn;
 		m_arpSounding = m_arpSounding2 = -1; // (the arp's notes go with it; it starts again with the next key)
 		m_arpCount = 0;
 		m_arpDown = 0;
 		m_midi.allNotesOff();
 		polyAllOff();
+		forgetExtraDrone(0);
 		m_midiActive = false;
 		linesDirty = true;
 	}
@@ -2193,11 +2388,18 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 		{ // ARP: a step every sixteenth at the sequencer's speed; the note is let go at 60% of it so each one is struck again
 			const bool arpOn = arpMode() > 0;
 			const bool latchNow = m_arpLatch != nullptr && m_arpLatch->load() > 0.5f;
-			if (arpOn != m_arpWasOn || (m_arpLatchWas && !latchNow)) { // switched on / off, or LATCH released: the held notes are dropped
+			const bool arpSwitched = arpOn != m_arpWasOn;
+			if (arpSwitched || (m_arpLatchWas && !latchNow)) { // switched on / off, or LATCH released: the held notes are dropped
 				m_arpWasOn = arpOn;
 				m_arpCount = 0;
 				m_arpDown = 0;
 				arpStop();
+				if (arpSwitched && arpOn) { // keys already down belong to the voice, and their release would now go to the arp: let go of them here
+					if (m_polyOn)
+						polyAllOff();
+					else
+						m_midi.allNotesOff();
+				}
 				linesDirty = true;
 			}
 			m_arpLatchWas = latchNow;
@@ -2265,6 +2467,23 @@ void TB303Processor::processBlockInner(juce::AudioBuffer<float> &buffer, juce::M
 			else if (m_machine.lines().gate)
 				m_midiActive = false;
 			tb303::CpuLines lines = m_midiActive ? midi0().lines() : m_machine.lines();
+			{ // PROB: each note the internal sequencer starts may be skipped (silent for its whole step). 0 = off: nothing is rolled
+				const float prob = m_seqProb != nullptr ? m_seqProb->load() : 0.0f;
+				if (!m_midiActive && prob > 0.0f) {
+					if (lines.gate && !m_seqGateWas) { // a new step: roll the dice once for it
+						m_seqRng = m_seqRng * 1664525u + 1013904223u;
+						m_seqSkip = float((m_seqRng >> 8) & 0xffffu) / 65535.0f < 0.97f * prob; // at the top it barely plays
+					}
+					if (!lines.gate)
+						m_seqSkip = false;
+					m_seqGateWas = lines.gate;
+					if (m_seqSkip)
+						lines.gate = lines.accent = lines.slide = false;
+				} else {
+					m_seqGateWas = lines.gate;
+					m_seqSkip = false;
+				}
+			}
 			if (!m_midiActive && lines.gate && m_scaleLock != nullptr && m_scaleLock->load() > 0.5f) { // SEQ LOCK: the sequencer's note moves to the nearest note of the PATTERN SCALE
 				const auto &deg = tb303::scaleAt(juce::roundToInt(m_patScale != nullptr ? m_patScale->load() : 0.0f)).degrees;
 				const int pc = ((lines.note % 12) + 12) % 12, base = lines.note - pc;
@@ -2441,8 +2660,11 @@ void TB303Processor::getStateInformation(juce::MemoryBlock &destData)
 {
 	auto state = m_params.copyState();
 	state.setProperty("model", m_modelVersion.load(), nullptr);
+	state.setProperty("distlaw", 2, nullptr); // the DIST knob's travel (setStateInformation)
 	if (controlledBy().isNotEmpty())
 		state.setProperty("controlledby", controlledBy(), nullptr);
+	if (projectNotes().isNotEmpty())
+		state.setProperty("notes", projectNotes(), nullptr);
 	// The board as it is: pattern RAM, the CPU and its own RAM (the selected pattern, the mode it
 	// is in), the latches. Without the ROM the CPU doesn't run: the board as the session left it.
 	const auto ram = [this] {
@@ -2476,8 +2698,18 @@ void TB303Processor::setStateInformation(const void *data, int sizeInBytes)
 		tree.removeProperty("machine", nullptr);
 		m_modelVersion = juce::jlimit(1, kModelVersion, int(tree.getProperty("model", 1)));
 		tree.removeProperty("model", nullptr);
+		// Saved before DIST went further (0.5.0 and older): the old knob's whole travel is the first 60 % of the new one's, so
+		// the sound is the one that was saved.
+		if (int(tree.getProperty("distlaw", 1)) < 2)
+			for (auto child : tree)
+				if (child["id"].toString() == "overdrive" && child.hasProperty("value"))
+					child.setProperty("value", float(child["value"]) * kDistKnee, nullptr);
+		tree.removeProperty("distlaw", nullptr);
 		setControlledBy(tree.getProperty("controlledby").toString());
 		tree.removeProperty("controlledby", nullptr);
+		if (tree.hasProperty("notes") || !tree.hasProperty("preset")) // (a preset never carries them, so loading one keeps the project's)
+			setProjectNotes(tree.getProperty("notes").toString());
+		tree.removeProperty("notes", nullptr);
 		{
 			const juce::String blob = tree.getProperty("tuningdata").toString(), tname = tree.getProperty("tuningname").toString();
 			tree.removeProperty("tuningdata", nullptr);

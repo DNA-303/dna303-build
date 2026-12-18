@@ -173,6 +173,18 @@ inline int snapshot(const juce::String &machine, const juce::String &png, const 
 	LemusProcessor p;
 	if (machine != "picker" && !p.selectMachine(machine))
 		return 1;
+	if (const auto pf = juce::SystemStats::getEnvironmentVariable("SNAP_PRESET", {}); pf.isNotEmpty()) { std::fprintf(stderr, "%s\n", p.loadStateFrom(juce::File(pf)).toRawUTF8()); p.setPresetName(juce::SystemStats::getEnvironmentVariable("SNAP_NAME", juce::File(pf).getFileNameWithoutExtension())); }
+	if (const auto nt = juce::SystemStats::getEnvironmentVariable("SNAP_NOTES", {}); nt.isNotEmpty())
+		if (auto *m = p.machineProcessor()) {
+			juce::MemoryBlock b;
+			m->getStateInformation(b);
+			if (auto x = juce::AudioProcessor::getXmlFromBinary(b.getData(), int(b.getSize()))) {
+				x->setAttribute("notes", nt);
+				juce::MemoryBlock o;
+				juce::AudioProcessor::copyXmlToBinary(*x, o);
+				m->setStateInformation(o.getData(), int(o.getSize()));
+			}
+		}
 	lemus::setRomPromptAnswered(machine, open != "prompt"); // kept in memory: the ROM folder is overridden
 	for (const auto &pair : juce::StringArray::fromTokens(juce::SystemStats::getEnvironmentVariable("LEMUS_SNAPSHOT_PARAMS", {}), ",", "")) {
 		const auto id = pair.upToFirstOccurrenceOf("=", false, false).trim();

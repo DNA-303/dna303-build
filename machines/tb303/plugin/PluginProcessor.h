@@ -69,6 +69,7 @@ public:
 	// 2 (2026-12): the knobs against their dials, the unit refitted with them (tb303::unitCalibration),
 	// TM3 at the service notes' 2.0 ms and FULL CUT OFF 2.3 kHz (a session saved before it keeps the
 	// 2.5 ms and 2.3 kHz it saved).
+	static constexpr float kDistKnee = 0.6f; // where on the DIST knob the old full drive sits
 	static constexpr int kModelVersion = 2;
 	static_assert(kModelVersion == tb303::kLatestModel);
 	// With SYNC, the sequencer's gate rises about 1.6 ms after the host's grid on average: the
@@ -163,6 +164,16 @@ public:
 	// The name on the front panel's "computer controlled" line (typed by the user, kept with the state).
 	juce::String controlledBy() const { const juce::SpinLock::ScopedLockType l(m_controlLock); return m_controlledBy; }
 	void setControlledBy(const juce::String &name) { const juce::SpinLock::ScopedLockType l(m_controlLock); m_controlledBy = name; }
+	// NOTES: the user's own notes about this project (the MODS drawer's atom), kept with the session, not with presets.
+	static constexpr int kNotesMax = 400;
+	// The meter beside the badge: takeMeterPeak hands back the channel's peak since the last call (and clears it); meterRms its ~300 ms RMS.
+	float takeMeterPeak(int ch) { return m_meterPeak[ch & 1].exchange(0.0f, std::memory_order_relaxed); }
+	float meterRms(int ch) const { return m_meterRms[ch & 1].load(std::memory_order_relaxed); }
+	std::atomic<float> m_meterPeak[2] {0.0f, 0.0f}, m_meterRms[2] {0.0f, 0.0f};
+	double m_meterMs[2] {0.0, 0.0};
+	float shownWavePos() const { return m_voice.userPosShown(); } // the wavetable frame really playing (LFOs included), -1 if none yet
+	juce::String projectNotes() const { const juce::SpinLock::ScopedLockType l(m_controlLock); return m_notes; }
+	void setProjectNotes(const juce::String &t) { const juce::SpinLock::ScopedLockType l(m_controlLock); m_notes = t.substring(0, kNotesMax); }
 
 	// Machine -> UI.
 	struct Snapshot {
@@ -245,6 +256,19 @@ private:
     double m_dlyLfoPrev = 0.0;
     tb303::Reverb m_reverb; // SPRING / PLATE / HALL (off = not run at all)
     float m_dlyMixSm = 0.0f, m_dlyFbSm = 0.0f;
+    std::atomic<float> *m_dlyIntensity = nullptr, *m_declickOn = nullptr;
+    std::atomic<float> *m_lfo3Rate = nullptr, *m_lfo3Depth = nullptr, *m_lfo3Wave = nullptr, *m_lfo3Mode = nullptr, *m_lfo3Dest = nullptr;
+    std::atomic<float> *m_env2Attack = nullptr, *m_env2Decay = nullptr, *m_env2Depth = nullptr, *m_env2Dest = nullptr; // ENV 2
+    struct Declick { float y1 = 0.0f, y2 = 0.0f, off = 0.0f, peak = 0.0f, ref = 0.0f; };
+    std::array<Declick, 2> m_declick;
+    // POLY switching without a click: the synth fades out (5 ms), the switch is made in silence, then it fades back in
+    float m_polyFade = 1.0f;
+    bool m_polyFadeOut = false;
+    std::atomic<float> *m_seqProb = nullptr; // PROB: the sequencer's skip chance
+    bool m_seqGateWas = false, m_seqSkip = false;
+    uint32_t m_seqRng = 0x13572468u;
+    int m_arpRunTotal = 0, m_arpRunStep = 0; // the arp's place in its run: 2 NOTES sounds on the last step only
+    juce::MidiBuffer m_polyPendingMidi; // MIDI held back while POLY fades out for the switch
     bool m_dlyActive = false;
     std::atomic<float> *m_arpLatch = nullptr, *m_arpTwo = nullptr, *m_seqTwo = nullptr, *m_scaleLock = nullptr, *m_envLoop = nullptr, *m_arpMode = nullptr, *m_patScale = nullptr, *m_smooth = nullptr, *m_userWave = nullptr, *m_wavePos = nullptr, *m_wavLfo = nullptr, *m_reverbSel = nullptr, *m_reverbMix = nullptr, *m_dlyLfo = nullptr, *m_userLevel = nullptr;
     std::atomic<float> *m_driveShape = nullptr, *m_drivePost = nullptr, *m_envInvert = nullptr, *m_driveTight = nullptr, *m_filterHp = nullptr;
@@ -271,7 +295,13 @@ private:
     float m_polyGainNow = 0.6f;
 	int m_extraDroneNote[3] = {0, 0, 0};
 	bool m_extraDroneValid[3] = {false, false, false};
-    int polyVoiceCount() const { return m_voicesParam ? juce::jlimit(2, 4, 2 + int(m_voicesParam->load() + 0.5f)) : 4; }
+    int polyVoiceCount() const
+    {
+        // the ARP plays one note at a time (two with 2 NOTE): while it runs POLY uses just two voices, and the others sleep (saves CPU)
+        if (m_arpMode != nullptr && m_arpMode->load() > 0.5f)
+            return 2;
+        return m_voicesParam ? juce::jlimit(2, 4, 2 + int(m_voicesParam->load() + 0.5f)) : 4;
+    }
     float polyGain() const { const int n = polyVoiceCount(); return n >= 4 ? 0.6f : n == 3 ? 0.7f : 0.85f; }
     double timeDivFactor() const
     {
@@ -315,6 +345,8 @@ private:
     void seqSecondSet(int want);
     int m_seqSecNote = -1;
     void polyAllOff();
+    void forgetExtraDrone(int from);
+    bool harshSource() const; // SMOOTH is on and a source that aliases is running
     tb303::MidiDriver &midi0() { return m_polyOn ? m_polyMidi[0] : m_midi; }
     void updateExtras();
     bool m_droneOn = false;
@@ -413,7 +445,7 @@ private:
 	// What the firmware has selected (section*8 + pattern), published by the audio thread; -1 until known.
 	std::atomic<int> m_fwSelected{-1};
 	std::vector<tb303::Machine::Step> m_randomSteps;
-	juce::String m_controlledBy;
+	juce::String m_controlledBy, m_notes;
 	mutable juce::SpinLock m_controlLock;
 	std::array<int, 3> m_randomSlot{}, m_undoSlot{};
 	std::array<uint8_t, 32> m_undoNibbles{};

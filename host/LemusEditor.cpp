@@ -1887,7 +1887,8 @@ public:
 			const auto ink = on ? px::black : it.enabled ? px::white : px::grey;
 			if (it.ticked)
 				px::drawIcon(g, px::Icon::Tick, {r.getX() + kPadX, r.getY(), kTickWidth, r.getHeight()}, kUnit, ink);
-			px::drawFit(g, it.text, r.withTrimmedLeft(kPadX + kTickWidth).withTrimmedRight(kPadX), kUnit, true, ink);
+			const auto textR = r.withTrimmedLeft(kPadX + kTickWidth).withTrimmedRight(kPadX);
+			px::drawFit(g, px::cutToFit(it.text, textR.getWidth(), kUnit, true), textR, kUnit, true, ink);
 		}
 	}
 
@@ -2157,7 +2158,8 @@ const bool cur = e.name == m_current;
 				if (cur)
 					px::drawIcon(g, px::Icon::Tick, {r.getX() + 6, r.getY(), 18, r.getHeight()}, kUnit, ink);
 				const int tagW = px::textWidth(e.cat.isEmpty() ? "-" : catShow(e.cat), kUnit, true) + 2 * kPad;
-				px::drawFit(g, e.name, r.withTrimmedLeft(28).withTrimmedRight(tagW + 6), kUnit, true, ink);
+				const auto nameR = r.withTrimmedLeft(28).withTrimmedRight(tagW + 6);
+				px::drawFit(g, px::cutToFit(e.name, nameR.getWidth(), kUnit, true), nameR, kUnit, true, ink);
 				px::drawFit(g, e.cat.isEmpty() ? "-" : catShow(e.cat), r.removeFromRight(tagW).withTrimmedRight(kPad), kUnit, true,
 				            hov ? px::black : e.cat.isEmpty() ? px::grey : px::warn, false);
 			}
@@ -2977,6 +2979,9 @@ private:
 	};
 	enum Command { kSave = 1, kSaveAs, kRename, kDelete, kImport, kFolder, kNewFolder, kState = 20, kRoms, kAbout, kUpdate, kSkin, kSkinFlip = 90, kSkinBase = 100, kPresetBase = 1000 };
 
+	// Room for 17 letters at the full size; a longer name ends in dots (and is told whole in the status area on hover),
+	// never in smaller letters.
+	static constexpr int kFieldWidth = 280;
 	void layoutPixel()
 	{
 		namespace px = lemus::pixel;
@@ -2988,7 +2993,7 @@ private:
 			return r;
 		};
 		m_r.prev = take(22);
-		m_r.field = take(240);
+		m_r.field = take(kFieldWidth);
 		m_r.next = take(22);
 		m_r.save = take(26);
 		m_r.browse = take(26);
@@ -3054,8 +3059,9 @@ private:
 		}
 		px::drawBox(g, m_r.field, kUnit, m_hit == Hit::Field ? px::hover : px::black, px::white);
 		const auto name = m_proc.presetName();
-		px::drawFit(g, name.isEmpty() ? juce::String("UNSAVED") : name, m_r.field.withTrimmedLeft(10).withTrimmedRight(32), kUnit, true,
-		            name.isEmpty() ? px::grey : px::white);
+		const auto nameArea = m_r.field.withTrimmedLeft(10).withTrimmedRight(32);
+		const auto shown = px::cutToFit(name.isEmpty() ? juce::String("UNSAVED") : name, nameArea.getWidth(), kUnit, true);
+		px::drawFit(g, shown, nameArea, kUnit, true, name.isEmpty() ? px::grey : px::white);
 		px::drawIcon(g, px::Icon::Down, {m_r.field.getRight() - 28, m_r.field.getY(), 22, m_r.field.getHeight()}, kUnit, px::white);
 
 		if (!m_r.update.isEmpty()) {
@@ -3121,6 +3127,8 @@ private:
 			}
 		} else if (m_hit == Hit::Tips) {
 			px::drawFit(g, lemus::panel::hoverHelpRef() ? "HOVER HELP IS ON: CLICK TO TURN IT OFF" : "HOVER HELP IS OFF: CLICK TO TURN IT ON", m_r.status, kUnit, true, px::white);
+		} else if (m_hit == Hit::Field && shown != name && name.isNotEmpty()) { // a name cut short in the box, whole
+			px::drawFit(g, name, m_r.status, kUnit, true, px::white);
 		} else if (m_hit == Hit::Init) {
 			px::drawFit(g, "INIT: DEFAULT 303 SOUND, ALL MODS OFF", m_r.status, kUnit, true, px::white);
 		} else if (m_thanksMs >= 0 && m_thanksMs < kThanksLength) {
@@ -3763,20 +3771,23 @@ int i = names.indexOf(current);
 const auto cats = readCategories();
 const auto it = cats.find(current);
 const juce::String cat = (i >= 0 && it != cats.end()) ? it->second : juce::String();
-if (cat.isNotEmpty()) { // stay in this label: NEXT/PREVIOUS only visit presets of the same kind
-	int j = i;
-	for (;;) {
-		j += dir;
-		if (j < 0 || j >= names.size()) {
-			notice("THAT'S THE LAST " + cat + " - PICK ANOTHER LABEL", true);
+if (cat.isNotEmpty()) { // stay in this label: NEXT/PREVIOUS visit presets of the same kind, round and round (never a dead end)
+	const auto mine = juce::StringArray::fromTokens(cat, ",", "");
+	auto shares = [&](const juce::String &other) { // a preset with two labels ("ACID,SEQ") belongs to both
+		for (const auto &l : juce::StringArray::fromTokens(other, ",", ""))
+			if (mine.contains(l.trim(), true))
+				return true;
+		return false;
+	};
+	for (int step = 1; step < names.size(); ++step) {
+		const int j = ((i + dir * step) % names.size() + names.size()) % names.size();
+		const auto c = cats.find(names[j]);
+		if (c != cats.end() && shares(c->second)) {
+			loadPreset(names[j]);
 			return;
 		}
-		const auto c = cats.find(names[j]);
-		if (c != cats.end() && c->second == cat)
-			break;
 	}
-	loadPreset(names[j]);
-	return;
+	// nothing else carries this label: step through all the presets instead
 }
 i = i < 0 ? (dir > 0 ? 0 : names.size() - 1) : (i + dir + names.size()) % names.size();
 loadPreset(names[i]);

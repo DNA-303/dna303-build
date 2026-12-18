@@ -212,40 +212,101 @@ inline void scene(juce::Graphics &g, juce::Rectangle<float> r)
 		for (int k = 0; k < 40; ++k)
 			dab(g, cx + (rnd() - 0.5f) * 30.0f, cy + (rnd() - 0.5f) * 5.0f, 3.0f + rnd() * 4.0f, (rnd() - 0.5f) * 0.3f, 1.2f, juce::Colour(rnd() < 0.5f ? 0xfffff4e0 : 0xfffbe6c8).withAlpha(0.6f));
 	}
-	// trees: clumps of upward-and-sideways dabs, cooler and deeper in the shade, warm where the sun lands
-	static const juce::uint32 treeP[] = {0xff5d8a5c, 0xff72a064, 0xff86b070, 0xff4f7a58, 0xff9cbf7e, 0xff6a8fa0};
-	static const juce::uint32 sunP[] = {0xffe3dc8a, 0xffcfd884, 0xfff0e6a0};
-	const float clumps[][3] = {{0.02f, 26.0f, 16.0f}, {0.07f, 24.0f, 20.0f}, {0.13f, 20.0f, 13.0f}, {0.2f, 30.0f, 15.0f}, {0.27f, 22.0f, 14.0f}, {0.34f, 20.0f, 13.0f}, {0.41f, 28.0f, 14.0f}, {0.47f, 20.0f, 12.0f}, {0.52f, 26.0f, 14.0f}, {0.59f, 22.0f, 13.0f}, {0.66f, 18.0f, 15.0f}, {0.73f, 26.0f, 14.0f}, {0.8f, 28.0f, 22.0f}, {0.87f, 20.0f, 14.0f}, {0.94f, 24.0f, 18.0f}, {0.99f, 28.0f, 14.0f}};
-	for (const auto &cl : clumps) {
-		const float cx = X0 + cl[0] * W, cy = Y0 + cl[1], rad = cl[2] * 1.3f; // broad crowns that overlap their neighbours
-		for (int k = 0; k < 520; ++k) {
-			const float a = rnd() * 6.2832f, d = std::sqrt(rnd()) * rad;
-			const float x = cx + std::cos(a) * d * 1.25f, y = cy + std::sin(a) * d * 0.8f;
-			if (y > meadowTop(x) - 1.0f) continue;
-			const bool lit = (y < cy - rad * 0.2f) && rnd() < 0.45f;
-			dab(g, x, y, 1.6f + rnd() * 2.2f, -0.9f + rnd() * 1.8f + (rnd() < 0.5f ? 1.57f : 0.0f), 1.0f + rnd() * 0.8f, (lit ? pick(sunP, 3) : pick(treeP, 6)).withAlpha(0.8f));
-		}
-		// a trunk laid in with a few vertical dabs
-		for (int k = 0; k < 8; ++k)
-			{ for (int t = -1; t <= 1; ++t) dab(g, cx + t * 0.7f + std::sin(float(k) * 0.9f + cl[0] * 20.0f) * 0.45f + (rnd() - 0.5f) * 0.4f, cy + rad * 0.45f + k * 2.2f, 3.0f, 1.57f + (rnd() - 0.5f) * 0.1f, 1.1f, juce::Colour(t < 0 ? 0xff8a7a62 : t > 0 ? 0xff55473a : 0xff6a5a48).withAlpha(0.85f)); }
-		// limbs forking off the trunk into the crown, each with a smaller twig, so no tree is a single straight stem
-		for (int b = 0; b < 6; ++b) {
-			const float by = cy + rad * 0.5f + rnd() * rad * 0.5f, side = (b % 2) ? 1.0f : -1.0f;
-			float px = cx, py = by, ang = -1.57f + side * (0.7f + rnd() * 0.5f);
-			const int segs = 4 + int(rnd() * 3.0f);
-			for (int sg = 0; sg < segs; ++sg) {
-				const float L = 1.6f + rnd() * 0.8f, w = juce::jmax(0.4f, 1.0f - 0.12f * sg);
-				dab(g, px + std::cos(ang) * L * 0.5f, py + std::sin(ang) * L * 0.5f, L, ang, w, juce::Colour(rnd() < 0.5f ? 0xff6a5a48 : 0xff4f4236).withAlpha(0.9f));
-				px += std::cos(ang) * L; py += std::sin(ang) * L;
-				ang += side * (rnd() * 0.25f) - side * 0.12f;
-				if (sg == 2) { // a twig splitting off
-					float tx2 = px, ty2 = py, ta = ang - side * 0.9f;
-					for (int tw = 0; tw < 3; ++tw) { dab(g, tx2 + std::cos(ta), ty2 + std::sin(ta), 1.5f, ta, 0.4f, juce::Colour(0xff55473a).withAlpha(0.85f)); tx2 += std::cos(ta) * 1.5f; ty2 += std::sin(ta) * 1.5f; ta += side * 0.15f; }
-				}
+	// trees, in three depths, none in a row: a hazy, cool canopy far back that closes over the whole top of the page; a middle
+	// wood of trees of every size, spacing and lean; and a few big dark crowns close by, lit warm on top. Air between them: the
+	// farther, the paler and bluer.
+	static const juce::uint32 farP[] = {0xff7fa3b4, 0xff8fb7a0, 0xff6f9ba8, 0xffa3c49a, 0xff9a95c8, 0xff86b0c0}; // blue, violet and green haze
+	static const juce::uint32 treeP[] = {0xff4c8f4a, 0xff63a83f, 0xff86bb4f, 0xff3d7a4f, 0xffa6c95a, 0xff4f88a8};
+	static const juce::uint32 nearP[] = {0xff3c6447, 0xff4a7352, 0xff2f5640, 0xff5a8456, 0xff456b5e};
+	static const juce::uint32 sunP[] = {0xfff0d86a, 0xffd9e070, 0xfff5c862, 0xffe9e28a}; // gold and lemon where the sun lands
+	struct Tree { float x, y, rad; };
+	std::vector<Tree> standing; // the middle and near trees: they get shadows and undergrowth at their feet
+	auto crown = [&](float cx, float cy, float rad, const juce::uint32 *pal, int n, float alpha, float sunny, int dabs, float dabScale) {
+		const float lean = (rnd() - 0.5f) * 0.5f, squash = 0.65f + rnd() * 0.35f, wide = 1.05f + rnd() * 0.45f;
+		const int lobes = 2 + int(rnd() * 3.0f); // a crown is several clumps, not one ball
+		for (int lb = 0; lb < lobes; ++lb) {
+			const float lx = cx + (rnd() - 0.5f) * rad * 1.1f + lean * rad * 0.6f, ly = cy + (rnd() - 0.6f) * rad * 0.6f, lr = rad * (0.55f + rnd() * 0.45f);
+			for (int k = 0; k < dabs / lobes; ++k) {
+				const float a = rnd() * 6.2832f, d = std::sqrt(rnd()) * lr;
+				const float x = lx + std::cos(a) * d * wide, y = ly + std::sin(a) * d * squash;
+				if (y > meadowTop(x) - 1.0f) continue;
+				const bool lit = (y < ly - lr * 0.25f) && rnd() < sunny;
+				const bool violet = !lit && y > ly + lr * 0.2f && rnd() < 0.14f; // the shade under a crown is violet, not grey
+				dab(g, x, y, (1.6f + rnd() * 2.2f) * dabScale, -0.9f + rnd() * 1.8f + (rnd() < 0.5f ? 1.57f : 0.0f), (1.0f + rnd() * 0.8f) * dabScale,
+				    (lit ? pick(sunP, 4) : violet ? juce::Colour(rnd() < 0.5f ? 0xff7d6fb0 : 0xff6a7fb8) : pick(pal, n)).withAlpha(alpha));
 			}
-			for (int k = 0; k < 4; ++k) // a few leaves over the tips so the limbs sit inside the crown
-				dab(g, px + (rnd() - 0.5f) * 3.0f, py + (rnd() - 0.5f) * 2.0f, 1.6f + rnd(), rnd() * 3.14f, 1.0f, pick(treeP, 6).withAlpha(0.85f));
 		}
+	};
+	auto trunk = [&](float cx, float cy, float rad, float scale, float lift = 0.0f) {
+		const float tilt = (rnd() - 0.5f) * 0.25f, base = meadowTop(cx) + 1.0f - lift;
+		for (float yy = cy + rad * 0.3f; yy < base; yy += 2.0f * scale)
+			for (int t = -1; t <= 1; ++t)
+				dab(g, cx + t * 0.6f * scale + (yy - cy) * tilt + (rnd() - 0.5f) * 0.4f, yy, 2.8f * scale, 1.57f + tilt + (rnd() - 0.5f) * 0.1f, 1.0f * scale, juce::Colour(t < 0 ? 0xff8a7a62 : t > 0 ? 0xff55473a : 0xff6a5a48).withAlpha(0.85f));
+		for (int b = 0; b < 4; ++b) { // limbs into the crown
+			const float side = (b % 2) ? 1.0f : -1.0f;
+			float px = cx + (cy + rad * 0.5f - cy) * tilt, py = cy + rad * (0.35f + rnd() * 0.4f), ang = -1.57f + side * (0.6f + rnd() * 0.6f);
+			for (int sg = 0; sg < 4; ++sg) {
+				const float L = (1.5f + rnd() * 0.8f) * scale;
+				dab(g, px + std::cos(ang) * L * 0.5f, py + std::sin(ang) * L * 0.5f, L, ang, juce::jmax(0.35f, (1.0f - 0.15f * sg) * scale), juce::Colour(rnd() < 0.5f ? 0xff6a5a48 : 0xff4f4236).withAlpha(0.88f));
+				px += std::cos(ang) * L; py += std::sin(ang) * L;
+				ang += side * (rnd() * 0.3f - 0.12f);
+			}
+		}
+	};
+	{ // the underpainting: the whole wood, from the top edge down to the meadow, laid in solid green first, so no gap between the
+		// leaves ever opens onto bare page: hazy blue-green up top, deeper green at its foot
+		juce::Path wood;
+		wood.startNewSubPath(X0 - 1.0f, Y0 - 1.0f);
+		wood.lineTo(X0 + W + 1.0f, Y0 - 1.0f);
+		for (float x = X0 + W + 1.0f; x >= X0 - 1.0f; x -= 1.0f)
+			wood.lineTo(x, meadowTop(x) + 0.5f);
+		wood.closeSubPath();
+		juce::ColourGradient deep(juce::Colour(0xff86a8b2), 0, Y0, juce::Colour(0xff4a7f52), 0, B - 24.0f, false);
+		deep.addColour(0.5, juce::Colour(0xff6c9c6a));
+		g.setGradientFill(deep);
+		g.fillPath(wood);
+	}
+	// far: a canopy right across the top, the page's upper edge always under leaves
+	for (float x = X0 - 6.0f; x < X0 + W + 6.0f; x += 7.0f + rnd() * 9.0f)
+		crown(x, Y0 + 2.0f + rnd() * 9.0f, 11.0f + rnd() * 8.0f, farP, 6, 0.7f, 0.12f, 300, 1.0f);
+	static const juce::uint32 deepP[] = {0xff4f8f5a, 0xff66a35a, 0xff3f7a58, 0xff7fb35e, 0xff5a8f8a, 0xff4a7f4c}; // the wood's depths: greener than the far haze
+	for (float x = X0 - 6.0f; x < X0 + W + 6.0f; x += 6.0f + rnd() * 7.0f) // a second, lower row of crowns behind the wood
+		crown(x, Y0 + 13.0f + rnd() * 10.0f, 9.0f + rnd() * 7.0f, deepP, 6, 0.72f, 0.1f, 260, 1.0f);
+	for (int i = 0; i < 4800; ++i) { // and every gap filled with leaves, thinning lower down, so no sky shows behind the trees
+		const float x = X0 + rnd() * W, y = Y0 - 1.0f + std::pow(rnd(), 1.3f) * 36.0f;
+		if (y > meadowTop(x) - 1.0f) continue;
+		dab(g, x, y, 2.0f + rnd() * 2.5f, rnd() * 3.14f, 1.2f + rnd() * 0.8f, (y < Y0 + 14.0f ? pick(farP, 6) : pick(deepP, 6)).withAlpha(0.62f));
+	}
+	for (int i = 0; i < 1600; ++i) { // undergrowth: a low, dense band of bushes and shade along the foot of the wood
+		const float x = X0 + rnd() * W, mt = meadowTop(x), y = mt - 1.0f - std::pow(rnd(), 0.7f) * 9.0f;
+		dab(g, x, y, 1.6f + rnd() * 2.0f, rnd() * 3.14f, 1.0f + rnd() * 0.8f, juce::Colour(rnd() < 0.3f ? 0xff4d6f58 : deepP[int(rnd() * 5.99f)]).withAlpha(0.75f));
+	}
+	// middle: an uneven wood
+	{ // groves and clearings, not a row: trees bunch up, then leave a gap; some stand further back, smaller and bluer, their feet
+		// higher up the slope
+		std::vector<juce::Point<float>> mid;
+		for (float x = X0 - 4.0f; x < X0 + W + 4.0f;) {
+			mid.push_back({x, rnd()});
+			x += rnd() < 0.35f ? 18.0f + rnd() * 22.0f : 3.0f + rnd() * 9.0f;
+		}
+		for (const auto &m : mid) if (m.y < 0.4f) { // the far ones first
+			const float rad = 6.0f + rnd() * 5.0f, cy = Y0 + 12.0f + rnd() * 9.0f, x = m.x + (rnd() - 0.5f) * 4.0f;
+			trunk(x, cy, rad, 0.55f, 3.0f + rnd() * 3.0f);
+			crown(x, cy, rad, deepP, 6, 0.8f, 0.25f, 300, 0.85f);
+		}
+		for (const auto &m : mid) if (m.y >= 0.4f) {
+			const float rad = 9.0f + rnd() * 12.0f, cy = Y0 + 5.0f + rnd() * 18.0f, x = m.x + (rnd() - 0.5f) * 4.0f;
+			trunk(x, cy, rad, 0.7f + rnd() * 0.25f, rnd() * 2.0f);
+			crown(x, cy, rad, treeP, 6, 0.82f, 0.35f, 520, 1.0f);
+			standing.push_back({x, cy, rad});
+		}
+	}
+	// near: a few big dark crowns, placed at random, lit warm on top
+	for (int i = 0; i < 5; ++i) {
+		const float x = X0 + (0.05f + 0.9f * rnd()) * W, rad = 17.0f + rnd() * 9.0f, cy = Y0 + 13.0f + rnd() * 9.0f;
+		trunk(x, cy, rad, 1.25f);
+		crown(x, cy, rad, nearP, 5, 0.9f, 0.4f, 760, 1.3f);
+		standing.push_back({x, cy, rad});
 	}
 	// the meadow: strokes of every green, then poppies, cornflowers and light
 	static const juce::uint32 grassP[] = {0xff8fbc5c, 0xffa9cf72, 0xff74a84a, 0xffc4d98a, 0xff5f9a46, 0xffd8e29a, 0xff86b8a0};
@@ -269,8 +330,8 @@ inline void scene(juce::Graphics &g, juce::Rectangle<float> r)
 		dab(g, x, y, 2.5f + rnd() * 3.0f, -0.4f + rnd() * 0.3f, 1.2f, juce::Colour(0xfffff2b8).withAlpha(0.35f));
 	}
 	// at the foot of each tree: shadow cast across the grass to the right, and a skirt of bushes and ferns
-	for (const auto &cl : clumps) {
-		const float cx = X0 + cl[0] * W, my = meadowTop(cx) + 1.5f;
+	for (const auto &tr : standing) {
+		const float cx = tr.x, my = meadowTop(cx) + 1.5f;
 		for (int k = 0; k < 26; ++k) // the shadow: cool, violet-green dabs lying along the ground
 			dab(g, cx + 1.0f + rnd() * 9.0f, my + 0.5f + (rnd() - 0.5f) * 2.2f, 2.0f + rnd() * 3.0f, (rnd() - 0.5f) * 0.12f, 1.0f, juce::Colour(rnd() < 0.5f ? 0xff6f8f8a : 0xff7d7fa6).withAlpha(0.42f));
 		for (int k = 0; k < 55; ++k) { // foliage round the base
@@ -292,6 +353,139 @@ inline void scene(juce::Graphics &g, juce::Rectangle<float> r)
 	dogAt(X0 + 70.0f, 5.5f, 1.6f, 0, false);
 	dogAt(X0 + 117.0f, 5.0f, 1.35f, 1, true);
 	dogAt(X0 + 96.0f, 3.5f, 1.3f, 2, false);
+}
+
+// The foreground, drawn over the scene's wash so it stands forward: two great trees cut off by the page's edges, and tall grass.
+// FAUXNET, after Monet's water-lily pond with the Japanese footbridge (1899, public domain): dense olive and blue-violet foliage, a
+// weeping willow at the left, the green arched footbridge with its railings across the picture, reeds under it, and the pond below:
+// a mauve band of reflection, lily pads and pink and white blossoms. All in short broken strokes.
+inline void monet(juce::Graphics &g, juce::Rectangle<float> r)
+{
+	juce::Graphics::ScopedSaveState ss(g);
+	g.reduceClipRegion(r.toNearestInt());
+	const float X0 = r.getX(), Y0 = r.getY(), W = r.getWidth(), H = r.getHeight();
+	unsigned seed = 1899u;
+	auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return float((seed >> 8) & 0xffff) / 65535.0f; };
+	auto pick = [&](const juce::uint32 *pal, int n) { return juce::Colour(pal[int(rnd() * (float(n) - 0.01f))]); };
+	// the ground colour: deep olive, a little lighter toward the middle
+	juce::ColourGradient base(juce::Colour(0xff3d4a2c), X0, Y0, juce::Colour(0xff55603a), X0 + W, Y0 + H * 0.5f, false);
+	g.setGradientFill(base);
+	g.fillRect(r);
+	static const juce::uint32 leaf[] = {0xff4f5b32, 0xff6c7a3c, 0xff8a9447, 0xff3f4d36, 0xff5d6f53, 0xff9aa25a, 0xff6b6f8f, 0xff7e7aa0,
+	                                    0xff4f8a7a, 0xff6fb3a8, 0xff8f6f9e, 0xff9e7a5a, 0xff3e5f6f, 0xff7aa05a}; // olive, moss, violet, turquoise, rust, deep blue
+	static const juce::uint32 lit[] = {0xffeee08a, 0xfff3c96b, 0xffe9a86b, 0xffd8e08a, 0xfff6efc0, 0xffb7a6d8, 0xffe3a6b8}; // gold, orange, cream, lavender, rose
+	const float bridgeY = Y0 + H * 0.7f, pondY = Y0 + H * 0.76f; // the bridge in the open band between the switch row and the keys
+	// foliage behind the bridge: thousands of short strokes, darker low and to the right, sun-touched patches higher up
+	for (int i = 0; i < 4200; ++i) {
+		const float x = X0 + rnd() * W, y = Y0 + rnd() * (pondY - Y0);
+		const bool sun = rnd() < (x > X0 + W * 0.45f ? 0.34f : 0.16f) && y < Y0 + H * 0.6f; // more light to the upper right
+		const juce::Colour c = sun ? pick(lit, 7) : pick(leaf, 14);
+		const float len = 1.6f + rnd() * 3.4f, ang = rnd() * 3.14f, wid = 0.8f + rnd() * 1.1f;
+		dab(g, x, y, len, ang, wid, c.withAlpha(0.65f)); // loose, fat strokes in many directions
+		if (rnd() < 0.35f) // impasto: a thin bright ridge on the stroke where the light catches the paint
+			dab(g, x - 0.25f, y - 0.25f, len * 0.7f, ang, wid * 0.3f, c.brighter(0.6f).withAlpha(0.55f));
+	}
+	{ // the light: a warm glow falling from the upper right
+		juce::ColourGradient sunG(juce::Colour(0x55ffd77a), X0 + W * 0.78f, Y0 - H * 0.1f, juce::Colour(0x00ffd77a), X0 + W * 0.3f, Y0 + H * 0.8f, true);
+		g.setGradientFill(sunG);
+		g.fillRect(r);
+	}
+	// the willow at the left: long drooping yellow-green strokes
+	for (int i = 0; i < 900; ++i) {
+		const float x = X0 + rnd() * W * 0.24f, y = Y0 + rnd() * H * 0.62f;
+		dab(g, x, y, 3.0f + rnd() * 5.0f, 1.45f + (rnd() - 0.5f) * 0.25f, 0.35f + rnd() * 0.3f,
+		    (rnd() < 0.5f ? pick(lit, 4) : juce::Colour(0xff6e8a3c)).withAlpha(0.75f));
+	}
+	// the pond: a mauve band of reflection under the bridge, then broken horizontal strokes of water
+	static const juce::uint32 water[] = {0xff8f8aa8, 0xff7e8a8f, 0xff9aa0a8, 0xff6f7d6a, 0xffa799b0, 0xff8a9a7a};
+	for (int i = 0; i < 2600; ++i) {
+		const float x = X0 + rnd() * W, y = pondY + rnd() * (Y0 + H - pondY);
+		const bool band = y < pondY + 4.0f;
+		dab(g, x, y, 2.0f + rnd() * 4.0f, (rnd() - 0.5f) * 0.12f, 0.4f + rnd() * 0.4f,
+		    (band ? juce::Colour(rnd() < 0.6f ? 0xffa0788f : 0xff8f6f86) : pick(water, 6)).withAlpha(0.8f));
+	}
+	// lily pads and blossoms on the water
+	for (int i = 0; i < 260; ++i) {
+		const float x = X0 + rnd() * W, y = pondY + 3.5f + rnd() * (Y0 + H - pondY - 3.5f);
+		const float s = 0.9f + rnd() * 1.4f;
+		g.setColour(juce::Colour(rnd() < 0.5f ? 0xff6f8a48 : 0xff8a9a52).withAlpha(0.85f));
+		g.fillEllipse(x - s, y - s * 0.35f, 2 * s, 0.7f * s);
+		if (rnd() < 0.3f) {
+			g.setColour(juce::Colour(rnd() < 0.6f ? 0xffe8b8c4 : 0xfff2ece0).withAlpha(0.95f));
+			g.fillEllipse(x - 0.45f, y - 0.4f, 0.9f, 0.6f);
+		}
+	}
+	// reeds under the bridge
+	for (int i = 0; i < 300; ++i) {
+		const float x = X0 + W * 0.28f + rnd() * W * 0.6f, y = bridgeY + 2.0f + rnd() * (pondY - bridgeY);
+		dab(g, x, y, 1.5f + rnd() * 2.5f, 1.2f + (rnd() - 0.5f) * 0.8f, 0.3f, juce::Colour(rnd() < 0.5f ? 0xff9fa45e : 0xff7d8a4a).withAlpha(0.8f));
+	}
+	// the footbridge: a shallow arch from the willow to the right edge, a deck, two rails and posts, in greyish green
+	// the bridge spans about half the picture, from the willow toward the right, as in the painting
+	auto arch = [&](float t, float lift) { const float x = X0 + W * (0.2f + 0.5f * t); return juce::Point<float>(x, bridgeY - lift - 4.0f * std::sin(3.14159f * t)); };
+	const juce::Colour deck(0xff7f9a78), rail(0xffcfdcc8), shade(0xff2f3f2c); // lighter, so the bridge reads through the wash
+	juce::Path deckP, rail1, rail2;
+	for (int k = 0; k <= 60; ++k) {
+		const float t = float(k) / 60.0f;
+		const auto d = arch(t, 0.0f), a = arch(t, 3.4f), b = arch(t, 6.4f);
+		if (k == 0) { deckP.startNewSubPath(d); rail1.startNewSubPath(a); rail2.startNewSubPath(b); }
+		else { deckP.lineTo(d); rail1.lineTo(a); rail2.lineTo(b); }
+	}
+	g.setColour(shade.withAlpha(0.8f));
+	g.strokePath(deckP, juce::PathStrokeType(2.6f));
+	g.setColour(deck);
+	g.strokePath(deckP, juce::PathStrokeType(1.7f));
+	g.setColour(rail);
+	g.strokePath(rail1, juce::PathStrokeType(0.75f));
+	g.strokePath(rail2, juce::PathStrokeType(0.85f));
+	for (int k = 0; k <= 10; ++k) {
+		const float t = float(k) / 10.0f;
+		const auto d = arch(t, 0.0f), b = arch(t, 6.4f);
+		g.drawLine(d.x, d.y, b.x, b.y, k % 4 == 0 ? 0.75f : 0.4f);
+	}
+}
+
+inline void foreground(juce::Graphics &g, juce::Rectangle<float> r)
+{
+	const float W = r.getWidth(), X0 = r.getX(), Y0 = r.getY(), B = r.getBottom();
+	juce::Graphics::ScopedSaveState ss(g);
+	g.reduceClipRegion(r.toNearestInt());
+	unsigned seed = 1899u;
+	auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return float((seed >> 8) & 0xffff) / 65535.0f; };
+	static const juce::uint32 nearP[] = {0xff3c6447, 0xff4a7352, 0xff2f5640, 0xff5a8456, 0xff456b5e};
+	// the foreground: two great trees right in front, cut off by the page's edges (dark bark lit on one side, boughs overhanging
+	// the top corners), and tall grass along the bottom edge, so the eye looks past them into the meadow
+	auto bigTree = [&](float tx, float lean, float side) {
+		const float tw = 3.6f;
+		for (float yy = Y0 - 2.0f; yy < B + 2.0f; yy += 1.1f) {
+			const float x = tx + (yy - Y0) * lean;
+			for (int t = 0; t < 9; ++t) {
+				const float f = float(t) / 8.0f; // across the trunk: lit edge, bark, shadow
+				const bool litSide = side > 0 ? f < 0.25f : f > 0.75f;
+				const juce::Colour c = litSide ? juce::Colour(rnd() < 0.5f ? 0xff8b7860 : 0xff9c8a6c) : juce::Colour(rnd() < 0.5f ? 0xff3e3229 : rnd() < 0.5f ? 0xff4d3f32 : 0xff2f2620);
+				dab(g, x - tw * 0.5f + f * tw + (rnd() - 0.5f) * 0.4f, yy, 1.6f + rnd() * 1.4f, 1.57f + (rnd() - 0.5f) * 0.3f, 1.1f, c.withAlpha(0.95f));
+			}
+		}
+		for (int b = 0; b < 2; ++b) { // boughs reaching inward over the corner, heavy with leaves
+			float px = tx, py = Y0 + 4.0f + b * 6.0f, ang = side > 0 ? -0.35f - rnd() * 0.3f : 3.14f + 0.35f + rnd() * 0.3f;
+			for (int sg = 0; sg < 4; ++sg) {
+				const float L = 2.6f;
+				dab(g, px + std::cos(ang) * L * 0.5f, py + std::sin(ang) * L * 0.5f, L, ang, juce::jmax(0.6f, 2.2f - 0.25f * sg), juce::Colour(0xff3a2f26).withAlpha(0.92f));
+				px += std::cos(ang) * L; py += std::sin(ang) * L;
+				ang += (side > 0 ? 1.0f : -1.0f) * (rnd() * 0.2f - 0.05f);
+			}
+			for (int k = 0; k < 260; ++k) {
+				const float a = rnd() * 6.2832f, d = std::sqrt(rnd()) * 6.0f;
+				dab(g, px - std::cos(ang) * 6.0f + std::cos(a) * d * 1.4f, py + std::sin(a) * d * 0.7f, 2.4f + rnd() * 2.6f, rnd() * 3.14f, 1.5f + rnd() * 1.0f,
+				    juce::Colour(rnd() < 0.15f ? 0xffd9d47e : nearP[int(rnd() * 4.99f)]).withAlpha(0.93f));
+			}
+		}
+	};
+	(void)bigTree; // (the near trees were taken out: only the grass is in front)
+	for (int i = 0; i < 420; ++i) { // tall grass, close up, along the bottom
+		const float x = X0 + rnd() * W, y = B + 0.5f - rnd() * 2.5f;
+		dab(g, x, y - 0.9f, 1.0f + rnd() * 1.3f, -1.57f + (rnd() - 0.5f) * 0.7f, 0.7f + rnd() * 0.5f, juce::Colour(rnd() < 0.5f ? 0xff4f7a3e : rnd() < 0.5f ? 0xff6a9448 : 0xff3c6233).withAlpha(0.6f));
+	}
 }
 
 } // namespace ghibli

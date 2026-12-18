@@ -78,6 +78,14 @@ public:
 		m_lines.gate = false;
 	}
 
+	// The note is let go for another to take this driver over (POLY). The pedal stays where it is.
+	void drop()
+	{
+		const bool pedal = m_sustain;
+		allNotesOff();
+		m_sustain = pedal;
+	}
+
 	// Counts note starts that raise GATE, so the voice can retrigger even when a new note
 	// arrives in the same sample as the previous note's release.
 	unsigned triggers() const { return m_triggers; }

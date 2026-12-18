@@ -842,6 +842,30 @@ HardwareView::Hit HardwareView::hitTestService(juce::Point<float> p) const
 
 // ====================================================================== the boards (cached)
 
+// PLEXI: the board exactly as the SERVICE view draws it from the service notes, rendered once at twice the size and laid under the
+// panel's top half (g in millimetres).
+void HardwareView::drawPlexiBoard(juce::Graphics &g, juce::Rectangle<float> faceMm)
+{
+	static juce::Image img;
+	if (!img.isValid()) {
+		img = juce::Image(juce::Image::ARGB, kWidth * 2, kPanelHeight * 2, true);
+		const juce::Image keepStatic = m_serviceStatic; // the render grains whatever image is m_serviceStatic: this one, for now
+		m_serviceStatic = img;
+		m_plexiRender = true;
+		{
+			juce::Graphics ig(img);
+			ig.addTransform(juce::AffineTransform::scale(2.0f));
+			renderServiceStatic(ig);
+		}
+		m_serviceStatic = keepStatic;
+		m_plexiRender = false;
+	}
+	juce::Graphics::ScopedSaveState keep(g);
+	g.reduceClipRegion(faceMm.toNearestInt());
+	g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
+	g.drawImageTransformed(img, juce::AffineTransform::scale(0.5f).followedBy(kMmToPx.inverted()));
+}
+
 void HardwareView::renderServiceStatic(juce::Graphics &g)
 {
 	// The bench: a grey anti-static mat.
@@ -1149,6 +1173,8 @@ void HardwareView::renderServiceStatic(juce::Graphics &g)
 		const Element &e = elements[k.element];
 		const auto c0 = centreOf(e);
 		const bool big = e.extra > 15;
+		if (big && m_plexiRender)
+			continue; // PLEXI: no square pot housings round the big knobs
 		const float r = big ? 12.0f : 8.3f;
 		const float dy = big ? 11.5f : 9.6f;
 		for (float dx : {-5.0f, 0.0f, 5.0f}) {

@@ -39,6 +39,8 @@ inline const juce::String &translate(const juce::String &en)
 	    {"SUB", juce::String::fromUTF8("サブ")}, {"LVL", juce::String::fromUTF8("音量")},
 	    {"REL", juce::String::fromUTF8("余韻")}, {"FINE", juce::String::fromUTF8("微調")},
 	    {"RATE", juce::String::fromUTF8("速度")}, {"DEPTH", juce::String::fromUTF8("深さ")},
+	    {"RATE 1", juce::String::fromUTF8("速度1")}, {"DEPTH 1", juce::String::fromUTF8("深さ1")}, {"RATE 2", juce::String::fromUTF8("速度2")}, {"DEPTH 2", juce::String::fromUTF8("深さ2")},
+	    {"ATTACK", juce::String::fromUTF8("立上り")}, {"DELAY", juce::String::fromUTF8("ディレイ")}, {"DLY INT", juce::String::fromUTF8("ディレイ強")},
 	    {"PLAY", juce::String::fromUTF8("再生")}, {"WRITE", juce::String::fromUTF8("書込")},
 	    {"ATT", juce::String::fromUTF8("立上")}, {"ENV", juce::String::fromUTF8("包絡")},
 	    {"FILTER", juce::String::fromUTF8("濾波")}, {"VCA", "VCA"}, {"VEL", juce::String::fromUTF8("強弱")},

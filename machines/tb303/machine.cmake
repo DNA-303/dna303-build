@@ -21,6 +21,7 @@ juce_add_binary_data(lemus_tb303_fonts HEADER_NAME TB303Fonts.h NAMESPACE TB303F
   ${LEMUS_FONTS_DIR}/IBMPlexMono-Regular.ttf
   ${LEMUS_FONTS_DIR}/IBMPlexMono-Medium.ttf
   ${LEMUS_FONTS_DIR}/IBMPlexMono-SemiBold.ttf
+  ${TB303_DIR}/plugin/art/poppies.jpg # FAUXNET's face: Monet, Poppy Field (1873, public domain), a band across the hill
 )
 
 set(TB303_PLUGIN_SOURCES
@@ -35,7 +36,7 @@ set(TB303_PLUGIN_INCLUDES ${TB303_DIR}/plugin ${LEMUS_ROOT_DIR})
 set_source_files_properties(${TB303_PLUGIN_SOURCES} PROPERTIES INCLUDE_DIRECTORIES "${TB303_PLUGIN_INCLUDES}")
 
 lemus_machine(tb303 instrument)
-lemus_plugin(tb303 NAME "ro-mono-303" CODE R303 VERSION 0.5.0 STAGE beta STANDALONE
+lemus_plugin(tb303 NAME "ro-mono-303" CODE R303 VERSION 0.6.3 STAGE beta STANDALONE
   DESCRIPTION "Emulation of the Roland TB-303. Not affiliated with Roland.")
 function(lemus_add_tb303 target)
   target_sources(${target} PRIVATE ${TB303_DIR}/tb303.cpp ${TB303_PLUGIN_SOURCES})
